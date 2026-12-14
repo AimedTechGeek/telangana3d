@@ -44,7 +44,7 @@ sun.shadow.bias = -0.0004;
 sun.shadow.normalBias = 0.02;
 scene.add(sun, sun.target);
 
-let manifest = null, region = null, grid = null, vectors = null, root = null;
+let manifest = null, region = null, grid = null, vectors = null, root = null, topology = null;
 let exag = 10, mode = 'works', hotDistrict = null, hotMesh = null, labels = [];
 const labelBox = $('labels');
 
@@ -106,6 +106,32 @@ function buildTerrain(waterTexture) {
       uv.set([x / W, z / H], k * 2);
     }
   }
+  const { index, boundary } = topology ??= buildTopology();
+  const top = new THREE.BufferGeometry();
+  top.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  top.setAttribute('elev', new THREE.BufferAttribute(elev, 1));
+  top.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  top.setIndex(new THREE.BufferAttribute(index, 1));
+  const topMesh = new THREE.Mesh(top, terrainMaterial(waterTexture));
+  topMesh.receiveShadow = topMesh.castShadow = true;
+
+  // Walls: every triangle edge used once is on the boundary; drop it to the floor.
+  const base = -Math.max(W, H) * BASE_SHARE;
+  const wall = [], wallColour = [];
+  const cTop = new THREE.Color(COLOURS.wallTop), cBottom = new THREE.Color(COLOURS.wallBottom);
+  for (let e = 0; e < boundary.length; e += 2) {
+    const u = boundary[e], v = boundary[e + 1];
+    const ux = pos[u * 3], uy = pos[u * 3 + 1], uz = pos[u * 3 + 2];
+    const vx = pos[v * 3], vy = pos[v * 3 + 1], vz = pos[v * 3 + 2];
+    wall.push(ux, uy, uz, ux, base, uz, vx, vy, vz, vx, vy, vz, ux, base, uz, vx, base, vz);
+    for (const c of [cTop, cBottom, cTop, cTop, cBottom, cBottom]) wallColour.push(c.r, c.g, c.b);
+  }
+  return finishTerrain(topMesh, wall, wallColour, base, W, H);
+}
+
+// Triangles and boundary edges of the region's mask; they do not depend on the exaggeration, so they are built once per region.
+function buildTopology() {
+  const { nx, ny } = region, nodata = manifest.nodata;
   const index = [], edges = new Map();
   const addTri = (a, b, c) => {
     index.push(a, b, c);
@@ -127,25 +153,12 @@ function buildTerrain(waterTexture) {
       }
     }
   }
-  const top = new THREE.BufferGeometry();
-  top.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  top.setAttribute('elev', new THREE.BufferAttribute(elev, 1));
-  top.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-  top.setIndex(index);
-  const topMesh = new THREE.Mesh(top, terrainMaterial(waterTexture));
-  topMesh.receiveShadow = topMesh.castShadow = true;
+  const boundary = [];
+  for (const { u, v, n } of edges.values()) if (n === 1) boundary.push(u, v);
+  return { index: new Uint32Array(index), boundary };
+}
 
-  // Walls: every triangle edge used once is on the boundary; drop it to the floor.
-  const base = -Math.max(W, H) * BASE_SHARE;
-  const wall = [], wallColour = [];
-  const cTop = new THREE.Color(COLOURS.wallTop), cBottom = new THREE.Color(COLOURS.wallBottom);
-  for (const { u, v, n } of edges.values()) {
-    if (n !== 1) continue;
-    const ux = pos[u * 3], uy = pos[u * 3 + 1], uz = pos[u * 3 + 2];
-    const vx = pos[v * 3], vy = pos[v * 3 + 1], vz = pos[v * 3 + 2];
-    wall.push(ux, uy, uz, ux, base, uz, vx, vy, vz, vx, vy, vz, ux, base, uz, vx, base, vz);
-    for (const c of [cTop, cBottom, cTop, cTop, cBottom, cBottom]) wallColour.push(c.r, c.g, c.b);
-  }
+function finishTerrain(topMesh, wall, wallColour, base, W, H) {
   const wallGeom = new THREE.BufferGeometry();
   wallGeom.setAttribute('position', new THREE.Float32BufferAttribute(wall, 3));
   wallGeom.setAttribute('color', new THREE.Float32BufferAttribute(wallColour, 3));
@@ -488,7 +501,7 @@ async function loadRegion(slug) {
     new THREE.TextureLoader().loadAsync(`${DATA}${meta.slug}.png`),
   ]);
   if (token !== loadToken) return;
-  region = meta; grid = new Int16Array(buf); vectors = vec;
+  region = meta; grid = new Int16Array(buf); vectors = vec; topology = null;
   tex.flipY = false; tex.colorSpace = THREE.NoColorSpace; tex.anisotropy = 4; tex.needsUpdate = true;
   waterTexture?.dispose(); waterTexture = tex;
   exag = defaultExaggeration(region);
@@ -518,10 +531,16 @@ function updateText() {
 
 // ---------- UI ----------
 $('elev-ramp').style.background = cssRamp(ELEV_STOPS);
+let rebuildQueued = false;
+const queueRebuild = () => {
+  if (rebuildQueued) return;
+  rebuildQueued = true;
+  requestAnimationFrame(() => { rebuildQueued = false; rebuild(true); });
+};
 $('exag').addEventListener('input', (e) => {
   exag = Number(e.target.value);
   $('exag-out').textContent = exag;
-  rebuild(true);
+  queueRebuild();
 });
 document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => {
   mode = b.dataset.mode;

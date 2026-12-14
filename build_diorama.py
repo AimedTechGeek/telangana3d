@@ -208,7 +208,8 @@ def build_region(slug: str, name: str, kind: str, region, dem, dem_transform, la
 
     return {"slug": slug, "name": name, "kind": kind, "nx": grid["nx"], "ny": grid["ny"], "cell": cell,
             "min": int(valid.min()), "max": int(valid.max()),
-            "area_km2": round(region.area / 1e6), "water_count": len(water),
+            "area_km2": round(region.area / 1e6),
+            "water_count": int(layers["tank_points"].within(region).sum()),   # same OSM tanks the map counts, unmerged
             "canal_km": round(sum(g.length for g in canals.geometry.intersection(region)) / 1000)}
 
 
@@ -223,7 +224,8 @@ def load_layers(districts: gpd.GeoDataFrame) -> dict:
     flow["q"] = flow["q"].astype(float)
     canals = read_layer("canals.geojson")
     canals["km"] = canals["km"].astype(float)
-    return {"water": water, "flow": flow, "canals": canals, "conduits": read_layer("conduits.geojson"),
+    tank_points = gpd.GeoSeries(tanks.geometry.representative_point(), crs=TARGET_CRS)
+    return {"water": water, "tank_points": tank_points, "flow": flow, "canals": canals, "conduits": read_layer("conduits.geojson"),
             "links": read_layer("links.geojson"), "dams": read_points("dams.json"),
             "pumps": read_points("pumphouses.json"), "cities": read_points("cities.json"), "districts": districts}
 
