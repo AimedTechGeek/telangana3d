@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Telangana 3D Water Diorama</title>
+<link rel="icon" href="data:,">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Source+Serif+4:opsz,wght@8..60,600&display=swap">
+<link rel="stylesheet" href="diorama.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="index.html" title="Back to the map">Telangana Atlas</a>
+  <span class="bar-sep"></span>
+  <span id="bar-region" class="bar-region">Telangana</span>
+  <nav class="bar-nav">
+    <button id="btn-districts" class="pill">Districts</button>
+    <a class="pill" href="index.html">Map</a>
+  </nav>
+</header>
+
+<main id="stage">
+  <canvas id="scene"></canvas>
+  <div id="labels"></div>
+  <div id="tip" class="tip" hidden></div>
+
+  <section class="hero">
+    <p class="kicker"><span class="kicker-line"></span><span id="kicker">India</span></p>
+    <h1 id="title">Telangana</h1>
+    <p class="sub">3D water diorama</p>
+    <p id="lede" class="lede">Click a district to open it as its own block.</p>
+    <dl class="stats">
+      <div><dt id="st-area">–</dt><dd>km²</dd></div>
+      <div><dt id="st-relief">–</dt><dd>metres, lowest to highest</dd></div>
+      <div><dt id="st-water">–</dt><dd>tanks and reservoirs</dd></div>
+    </dl>
+    <button id="btn-back" class="back" hidden>‹ Whole state</button>
+  </section>
+
+  <aside id="districts" class="panel districts" hidden>
+    <div class="panel-head"><strong>Districts</strong><button id="btn-close" class="x" aria-label="Close">×</button></div>
+    <ul id="district-list"></ul>
+  </aside>
+
+  <aside class="panel legend">
+    <div class="seg" role="tablist">
+      <button data-mode="works" class="on">Water works</button>
+      <button data-mode="gradient">Gradient</button>
+    </div>
+    <div id="legend-works">
+      <p class="key"><i style="background:#1f6fc4"></i>River (width = average flow)</p>
+      <p class="key"><i style="background:#5aa6e0"></i>Tank or reservoir</p>
+      <p class="key"><i style="background:#9a3412"></i>Main canal</p>
+      <p class="key"><i style="background:#c2410c"></i>Canal</p>
+      <p class="key"><i class="dash" style="--c:#7c2d12"></i>Tunnel</p>
+      <p class="key"><i style="background:#f59e0b"></i>Under construction</p>
+      <p class="key"><i style="background:#0f766e"></i>Lift link (schematic)</p>
+      <p class="key"><i class="sq" style="background:#8b5e3c"></i>Dam or barrage · <i class="sq" style="background:#e7e1d6;border:1px solid #c2410c"></i>pump house</p>
+    </div>
+    <div id="legend-gradient" hidden>
+      <div class="ramp"></div>
+      <p class="ramp-ticks"><span>0%</span><span>0.15%</span><span>0.4%</span><span>1%+</span></p>
+      <p class="note">Ground slope along each river and canal, from the terrain model, smoothed over 1.5 km. It is not the water's hydraulic gradient.</p>
+    </div>
+    <div class="elev">
+      <div id="elev-ramp" class="elev-ramp"></div>
+      <p class="ramp-ticks"><span id="elev-min">–</span><span>ground height</span><span id="elev-max">–</span></p>
+    </div>
+    <label class="exag">Vertical ×<output id="exag-out">1</output>
+      <input id="exag" type="range" min="1" max="40" step="1" value="10">
+    </label>
+  </aside>
+
+  <div class="tools">
+    <button id="zoom-in" title="Zoom in">+</button>
+    <button id="zoom-out" title="Zoom out">−</button>
+    <button id="reset" title="Reset view">⤢</button>
+    <button id="spin" title="Turn slowly">⟳</button>
+  </div>
+
+  <div id="loading" class="loading">Loading terrain…</div>
+</main>
+
+<footer class="foot">
+  <span><b>Drag</b> to rotate · <b>Right-drag</b> to pan · <b>Scroll</b> to zoom · <b>Click</b> a district to open it</span>
+  <span class="credits">Terrain: Copernicus DEM GLO-90 © DLR e.V. 2010–2014 and © Airbus 2014–2018, ESA · water and canals © OpenStreetMap contributors · rivers: HydroRIVERS · boundaries: geoBoundaries</span>
+</footer>
+
+<script type="module" src="diorama.js"></script>
+</body>
+</html>

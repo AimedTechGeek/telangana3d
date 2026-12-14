@@ -379,6 +379,8 @@ uv run python build_web_data.py   # profiles, contours, layers -> web/data (and 
                                   # also web/data/reservoirs.geojson, web/data/conduits.geojson (the 3D works)
                                   # and web/data/flow_bubbles.geojson (the canvas bubbles, reaches of 300 m³/s or more)
 uv run python propose_water.py    # the Proposal view: reservoir sites, routes, pump houses -> web/data/proposal.*
+uv run python build_diorama.py    # the 3D diorama (web/diorama.html): a terrain block for the state and each
+                                  # district, with its water, rivers and canals -> web/data/diorama/ (~11 MB, ~15 s)
 uv run python web_smoke_test.py   # headless Edge check of the web map -> out/web_home.png
 uv run python web_sketch_test.py  # headless Edge check of the Sketch tool -> out/web_sketch.png
 uv run python web_ui_test.py      # headless Edge check of the lenses, drawer, timeline and settings
