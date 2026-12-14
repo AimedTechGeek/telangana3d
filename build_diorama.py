@@ -25,6 +25,7 @@ import json
 import math
 import re
 from pathlib import Path
+from urllib.parse import unquote
 
 import geopandas as gpd
 import numpy as np
@@ -82,6 +83,18 @@ BARRAGE_SPECS = {
 }
 BARRAGE_DEFAULT_M = 800.0
 RIVER_SEARCH_M = 3000.0
+BORDER_WORKS_M = 3000.0      # a dam or barrage on a border river belongs to the district beside it
+
+# Dams: length, height, type and gate count from the infoboxes in the committed Wikipedia snapshot. A dam is drawn as a
+# gated spillway centred on the river plus flanks: masonry blocks for gravity dams, an earth embankment otherwise.
+WIKIPEDIA_DAMS = ROOT / "data" / "raw" / "wikipedia_dams.json"
+MASONRY_DAMS = {"Nagarjuna Sagar Dam"}     # masonry gravity dam whose infobox leaves dam_type empty
+# Gate counts stated in the article text of the same snapshot where the infobox has none.
+DAM_GATES_FROM_TEXT = {"Nagarjuna Sagar Dam": 26, "Sriram Sagar Project": 42, "Mid Manair Dam": 25, "Singur Dam": 17,
+                       "Lower Manair Dam": 20, "Pulichintala Project": 24}
+SPILL_BAY_M = 18.0
+SPILL_SHARE = 0.12                         # estimated spillway share of the dam length when no gate count is given
+DAM_DEFAULT_M = 1500.0
 
 # Per scale: line simplification and densify step (metres), and which features to keep.
 SCALES = {
@@ -227,10 +240,12 @@ def build_region(slug: str, name: str, kind: str, region, dem, dem_transform, la
                              lambda r: {"n": r["name"], "st": text(r["status"]), "s": text(r["scheme"]), "pw": text(r["power"]),
                                         "a": r["heading"]}),
         "barrages": [dict(b, p=local_coords(b["segment"], grid), segment=None) for b in layers["barrages"]
-                     if region.buffer(grid["cell"]).contains(b["segment"].centroid)],
-        "crests": clip_lines(layers["crests"], region, grid, {**scale, "step": max(scale["step"], 50.0)},
-                             lambda r: {"n": text(r["name"]), "h": float(r["height"]) if r["height"] else None,
-                                        "st": text(r["status"])}),
+                     if region.buffer(BORDER_WORKS_M).contains(b["segment"].centroid)],
+        "dams3d": [dict({k: v for k, v in d.items() if k not in ("spill", "flanks")},
+                        spill=local_coords(d["spill"], grid) if d["spill"] is not None else None,
+                        flanks=[local_coords(segmentize(f, 40.0), grid) for f in d["flanks"]])
+                   for d in layers["dams3d"] if region.buffer(BORDER_WORKS_M).contains(
+                       (d["spill"] if d["spill"] is not None else d["flanks"][0]).centroid)],
         "trees": sample_cover(layers["trees"], grid, MAX_TREES[kind], seed=1),
         "built": [] if slug == BUILDINGS_CITY else sample_cover(layers["built"], grid, MAX_BUILT[kind], seed=2),
         "cities": clip_points(layers["cities"], region, grid,
@@ -307,6 +322,89 @@ def build_barrages(dams: gpd.GeoDataFrame, crests: gpd.GeoDataFrame, flow: gpd.G
                          "est": "gates" not in spec, "len": round(length), "osm": bool(len(lines)),
                          "segment": LineString([(centre.x - dx, centre.y - dy), (centre.x + dx, centre.y + dy)])})
     return barrages
+
+
+def infobox_metres(wikitext: str, field: str) -> float | None:
+    """First length in an infobox field: {{convert|512|m|...}}, {{cvt|1,132|m}} or a bare number, in metres."""
+    match = re.search(r"\|\s*" + field + r"\s*=([^\n]*)", wikitext)
+    if not match:
+        return None
+    value = match.group(1)
+    number = re.search(r"\{\{(?:convert|cvt)\s*\|\s*([\d,.]+)\s*\|\s*(km|m|ft)", value, re.I) \
+        or re.match(r"\s*([\d,.]+)\s*(km|m|ft)?", value)
+    if not number:
+        return None
+    try:
+        amount = float(number.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    unit = (number.group(2) or "m").lower()
+    return amount * {"km": 1000.0, "m": 1.0, "ft": 0.3048}[unit]
+
+
+def dam_spec(dam, wikitexts: dict) -> dict:
+    title = unquote(dam["url"].rsplit("/", 1)[-1]).replace("_", " ") if "wikipedia.org" in (dam["url"] or "") else None
+    text_ = wikitexts.get(title) or ""
+    dam_type = re.search(r"\|\s*dam_type\s*=([^\n]*)", text_)
+    dam_type = dam_type.group(1).lower() if dam_type else ""
+    gates = re.search(r"\|\s*spillway_count\s*=\s*(\d+)", text_)
+    height = infobox_metres(text_, "dam_height")
+    return {"length": infobox_metres(text_, "dam_length"), "height": height if height and height < 200 else None,
+            "gates": int(gates.group(1)) if gates else DAM_GATES_FROM_TEXT.get(dam["name"]),
+            "masonry": dam["name"] in MASONRY_DAMS or ("gravity" in dam_type and "earth" not in dam_type)}
+
+
+def split_line(line: LineString, start: float, end: float) -> tuple[LineString | None, LineString, LineString | None]:
+    """The parts of a line before, between and after two distances along it."""
+    from shapely.ops import substring
+    before = substring(line, 0, start) if start > 1 else None
+    after = substring(line, end, line.length) if end < line.length - 1 else None
+    return before, substring(line, start, end), after
+
+
+def build_dams(dams: gpd.GeoDataFrame, crests: gpd.GeoDataFrame, flow: gpd.GeoDataFrame, water: gpd.GeoDataFrame) -> list[dict]:
+    """Each dam as an axis line: a gated spillway where it crosses the river and flanks on either side."""
+    wikitexts = json.loads(WIKIPEDIA_DAMS.read_text(encoding="utf-8"))
+    big = flow[flow["q"] >= 5]
+    out = []
+    for _, dam in dams[dams["kind"] == "dam"].iterrows():
+        spec = dam_spec(dam, wikitexts)
+        lines = crests[crests["name"] == dam["name"]]
+        river = big[big.distance(dam.geometry) < RIVER_SEARCH_M]
+        river_line = river.geometry[river["q"].idxmax()] if len(river) else None
+        height = spec["height"] or (float(lines["height"].max()) if len(lines) and lines["height"].notna().any() else None)
+        if len(lines):
+            axis = max(line_parts(max(lines.geometry, key=lambda g: g.length)), key=lambda g: g.length)
+            hit = axis.intersection(river_line) if river_line is not None else None
+            centre_at = axis.project(hit.centroid) if hit is not None and not hit.is_empty else axis.length / 2
+        else:
+            length = spec["length"] or DAM_DEFAULT_M
+            if river_line is not None:
+                along = nearest_points(river_line, dam.geometry)[0]
+                d = river_line.project(along)
+                a, b = river_line.interpolate(max(0.0, d - 100)), river_line.interpolate(min(river_line.length, d + 100))
+                angle = math.atan2(b.y - a.y, b.x - a.x) + math.pi / 2
+                centre = along
+            else:   # an off-river reservoir: its bund follows the nearest shore
+                shore = water.geometry[water.distance(dam.geometry).idxmin()].exterior
+                d = shore.project(dam.geometry)
+                a, b = shore.interpolate(max(0.0, d - 100)), shore.interpolate(min(shore.length, d + 100))
+                angle = math.atan2(b.y - a.y, b.x - a.x)
+                centre = shore.interpolate(d)
+            dx, dy = math.cos(angle) * length / 2, math.sin(angle) * length / 2
+            axis = LineString([(centre.x - dx, centre.y - dy), (centre.x + dx, centre.y + dy)])
+            centre_at = axis.length / 2
+        gates_known = spec["gates"] is not None
+        gates = spec["gates"] if gates_known else (max(4, min(40, round(SPILL_SHARE * axis.length / SPILL_BAY_M)))
+                                                   if river_line is not None else 0)
+        spill = min(gates * SPILL_BAY_M, axis.length * 0.8)
+        start = max(0.0, min(axis.length - spill, centre_at - spill / 2))
+        before, gated, after = split_line(axis, start, start + spill)
+        out.append({"n": dam["name"], "st": text(dam["status"]), "masonry": spec["masonry"], "h": round(height, 1) if height else None,
+                    "gates": int(gates), "gates_est": not gates_known, "len": round(axis.length),
+                    "len_src": "infobox" if spec["length"] and not len(lines) else "OSM crest line" if len(lines) else "assumed",
+                    "spill": gated if spill > 0 else None, "flanks": [g for g in (before, after) if g is not None and g.length > 5]})
+    return out
 
 
 def load_cover() -> tuple[np.ndarray, np.ndarray]:
@@ -389,7 +487,7 @@ def load_layers(districts: gpd.GeoDataFrame) -> dict:
     crests = read_layer("dam_lines.geojson")
     trees, built = load_cover()
     return {"water": water, "tank_points": tank_points, "flow": flow, "barrages": build_barrages(dams, crests, flow),
-            "crests": crests[~crests["name"].isin(dams.loc[dams["kind"] == "barrage", "name"])],
+            "dams3d": build_dams(dams, crests, flow, water),
             "trees": trees, "built": built, "canals": canals, "conduits": read_layer("conduits.geojson"),
             "links": links, "dams": dams,
             "pumps": pumps, "cities": read_points("cities.json"), "districts": districts}

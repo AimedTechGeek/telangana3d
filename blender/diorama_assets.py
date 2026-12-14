@@ -52,8 +52,11 @@ PALETTES = {
     "pumphouse": {"wall": "e7e1d6", "roof": "c2410c", "pipe": "d4895a", "concrete": "c9c5bc", "water": "5aa6e0"},
     "tree_round": {"trunk": "6b4f3a", "leaf": "4f7a3a"},
     "tree_tall": {"trunk": "6b4f3a", "leaf": "3f6b35"},
+    "dam_spillway_bay": {"concrete": "c9c5bc", "gate": "3f6f8f", "deck": "9a958b", "hoist": "e7e1d6", "apron": "b5b0a6"},
+    "dam_gravity_block": {"masonry": "b9b1a3", "deck": "9a958b", "parapet": "e7e1d6"},
 }
-BUDGETS = {"barrage_bay": 350, "barrage_end": 200, "pumphouse": 3000, "tree_round": 40, "tree_tall": 40}
+BUDGETS = {"barrage_bay": 350, "barrage_end": 200, "pumphouse": 3000, "tree_round": 40, "tree_tall": 40,
+           "dam_spillway_bay": 400, "dam_gravity_block": 120}
 
 
 def srgb_to_linear(c):
@@ -106,14 +109,17 @@ class Builder:
         faces = [self.bm.faces.new([vs[k] for k in q]) for n, q in quads.items() if n not in skip]
         self._finish(faces, mat)
 
-    def prism(self, profile, x0, x1, mat):
-        """Closed solid: a (z, y) profile polygon extruded along X from x0 to x1."""
+    def prism(self, profile, x0, x1, mat, caps=True):
+        """Closed solid: a (z, y) profile polygon extruded along X from x0 to x1.
+        caps=False drops the two end faces (for faces that sit on tiling planes)."""
         a = [self._v((x0, y, z)) for z, y in profile]
         b = [self._v((x1, y, z)) for z, y in profile]
         n = len(profile)
         faces = [self.bm.faces.new(a), self.bm.faces.new(b)]
         faces += [self.bm.faces.new((a[i], a[(i + 1) % n], b[(i + 1) % n], b[i])) for i in range(n)]
         self._finish(faces, mat, recalc=True)
+        if not caps:
+            bmesh.ops.delete(self.bm, geom=faces[:2], context="FACES_ONLY")
 
     def loft(self, rings, mat):
         """Closed solid through rings (lists of equal length of (x, y, z)), end rings capped."""
@@ -222,8 +228,8 @@ def build_barrage_bay(b):
         b.box(0, X1, DECK_TOP, DECK_TOP + 1.1, z, z + 0.2, "railing", skip=open_x | {"-y"})
 
     # hoist gantry: a column on each half pier, a slab above, a hoist housing on the slab
-    for (xa, xb) in ((0, ph), (X1 - ph, X1)):
-        b.box(xa, xb, PIER_TOP, HOIST_DECK_Y0, -6.5, -1.5, "concrete", skip=open_x | {"-y", "+y"})
+    for (xa, xb, tile_face) in ((0, ph, "-x"), (X1 - ph, X1, "+x")):
+        b.box(xa, xb, PIER_TOP, HOIST_DECK_Y0, -6.5, -1.5, "concrete", skip={tile_face, "-y", "+y"})
     b.box(0, X1, HOIST_DECK_Y0, HOIST_DECK_Y1, HOIST_Z0, HOIST_Z1, "concrete", skip=open_x)
     b.box(3, 15, HOIST_DECK_Y1, 36, -8, -2, "hoist", skip={"-y"})
     b.prism([(-8.4, 36), (-1.6, 36), (-5, 37.6)], 2.6, 15.4, "hoist")
@@ -379,12 +385,92 @@ def build_tree_tall(b):
     b._finish(faces, "leaf", recalc=True)
 
 
+
+# ---------------------------------------------------------------- 6. dam spillway bay
+OGEE_CREST_Z, OGEE_CREST_Y = 3.0, 36.0
+SPILL_PIER_TOP = 50.0
+SPILL_GATE_C = (15.0, 44.0)   # trunnion (z, y)
+SPILL_GATE_R = (16.0, 15.4)   # outer, inner radius
+
+
+def ogee_profile():
+    """(z, y) of the dam body: vertical upstream face, ogee crest (y = x^1.85 / 14.2 below the crest),
+    0.75H:1V glacis, bucket and lip, closed along the foundation."""
+    pts = [(0, 0), (0, 35.2), (1.0, 36.0), (OGEE_CREST_Z, OGEE_CREST_Y)]
+    for x in (1, 2.5, 4.5, 7, 10, 13, 15.2):
+        pts.append((OGEE_CREST_Z + x, OGEE_CREST_Y - x ** 1.85 / 14.2))
+    # glacis: slope 1.333 down from the tangent point, then bucket and lip
+    pts += [(32.6, 6.0), (35.0, 3.9), (37.5, 2.4), (40.0, 1.7), (42.5, 2.1), (44.5, 3.3), (46.0, 4.8), (46.0, 0)]
+    return pts
+
+
+def build_dam_spillway_bay(b):
+    X1, ph = BAY_PITCH, PIER_HALF
+    open_x = {"-x", "+x"}
+    b.prism(ogee_profile(), 0, X1, "concrete")
+    pier = [(0, 30), (-5, 38), (-5, SPILL_PIER_TOP), (16, SPILL_PIER_TOP), (16, 27)]
+    b.prism(pier, 0, ph, "concrete")
+    b.prism(pier, X1 - ph, X1, "concrete")
+
+    zc, yc = SPILL_GATE_C
+    ro, ri = SPILL_GATE_R
+    phi0 = math.asin((OGEE_CREST_Y - yc) / ro)
+    phi1 = math.asin((48.0 - yc) / ro)
+    steps = 5
+    phis = [phi0 + (phi1 - phi0) * i / steps for i in range(steps + 1)]
+    outer = [(zc - ro * math.cos(p), yc + ro * math.sin(p)) for p in phis]
+    inner = [(zc - ri * math.cos(p), yc + ri * math.sin(p)) for p in phis]
+    b.prism(outer + inner[::-1], ph, X1 - ph, "gate", caps=False)
+    for (xa, xb) in ((ph, ph + 0.7), (X1 - ph - 0.7, X1 - ph)):
+        for p in (inner[0], inner[-1]):
+            d = Vector((p[0] - zc, p[1] - yc)).normalized()
+            n = Vector((-d.y, d.x)) * 0.5
+            b.prism([(zc + n.x, yc + n.y), (p[0] + n.x, p[1] + n.y), (p[0] - n.x, p[1] - n.y), (zc - n.x, yc - n.y)],
+                    xa, xb, "gate")
+    for deg in (-18, 6):
+        a = math.radians(deg)
+        gz, gy = zc - (ri - 0.5) * math.cos(a), yc + (ri - 0.5) * math.sin(a)
+        b.box(ph + 0.7, X1 - ph - 0.7, gy - 0.4, gy + 0.4, gz - 0.4, gz + 0.4, "gate", skip=open_x)
+
+    b.box(0, X1, SPILL_PIER_TOP, 52.0, 4.0, 12.0, "deck", skip=open_x | {"-y"})
+    for (xa, xb, tile_face) in ((0, ph, "-x"), (X1 - ph, X1, "+x")):
+        b.box(xa, xb, 52.0, 56.0, -4.0, 0.0, "concrete", skip={tile_face, "-y", "+y"})
+    b.box(0, X1, 56.0, 57.0, -5.0, 2.0, "concrete", skip=open_x)
+    b.box(3, 15, 57.0, 61.0, -4.0, 1.0, "hoist", skip={"-y"})
+    b.prism([(-4.4, 61.0), (1.4, 61.0), (-1.5, 62.6)], 2.6, 15.4, "hoist")
+    rope_z = zc - ro * math.cos(phi1)
+    for x in (5, 13):
+        b.box(x - 0.12, x + 0.12, 48.0, 56.0, rope_z - 0.12, rope_z + 0.12, "gate", skip={"-y", "+y"})
+    b.box(0, X1, -1, 0, 46.0, 62.0, "apron", skip=open_x | {"-y"})
+
+
+# ---------------------------------------------------------------- 7. dam gravity block
+GRAV_PITCH, GRAV_TOP, GRAV_SLOPE, GRAV_ROAD = 20.0, 52.0, 0.75, 10.0
+
+
+def build_dam_gravity_block(b):
+    X1 = GRAV_PITCH
+    open_x = {"-x", "+x"}
+    deck_y0 = GRAV_TOP - 2.0
+    shoulder_y = GRAV_TOP - GRAV_ROAD / GRAV_SLOPE      # where the 0.75:1 face meets the road edge
+    toe_z = GRAV_SLOPE * GRAV_TOP
+    b.prism([(0, 0), (toe_z, 0), (GRAV_ROAD, shoulder_y), (GRAV_ROAD, deck_y0), (0, deck_y0)], 0, X1, "masonry")
+    for y in (8.0, 16.0, 24.0, 32.0):                   # coursing ledges on the downstream face
+        fz = GRAV_SLOPE * (GRAV_TOP - y)
+        b.box(0, X1, y, y + 0.4, fz - 0.2, fz + 0.35, "masonry", skip=open_x | {"-y", "-z"})
+    b.box(0, X1, deck_y0, GRAV_TOP, 0, GRAV_ROAD, "deck", skip=open_x | {"-y"})
+    for z0 in (0.0, GRAV_ROAD - 0.5):
+        b.box(0, X1, GRAV_TOP, GRAV_TOP + 1.2, z0, z0 + 0.5, "parapet", skip=open_x | {"-y"})
+
+
 MODELS = {
     "barrage_bay": build_barrage_bay,
     "barrage_end": build_barrage_end,
     "pumphouse": build_pumphouse,
     "tree_round": build_tree_round,
     "tree_tall": build_tree_tall,
+    "dam_spillway_bay": build_dam_spillway_bay,
+    "dam_gravity_block": build_dam_gravity_block,
 }
 
 

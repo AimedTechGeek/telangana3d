@@ -8,16 +8,21 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
-const MODEL_NAMES = ['barrage_bay', 'barrage_end', 'pumphouse', 'tree_round', 'tree_tall'];
+const MODEL_NAMES = ['barrage_bay', 'barrage_end', 'pumphouse', 'tree_round', 'tree_tall', 'dam_spillway_bay', 'dam_gravity_block'];
 const BAY = { pitch: 18, height: 25, end: 30 };     // metres, as built in Blender
 const BARRAGE_HEIGHT_M = { min: 15, max: 35 };       // structure height above the bed, from the bank heights
 const TREE_M = 14, HOUSE_M = { w: 14, d: 10, h: 7 };
 const PUMP_M = 1;                                    // the pump-house model is already in metres
-const BOOST = { across: 0.006, pump: 0.012, tree: 0.0035, house: 0.003 };   // wanted size as a share of camera distance
-const BOOST_MAX = { across: 10, pump: 12, tree: 40, house: 40 };
+const BOOST = { dam: 0.006, across: 0.012, pump: 0.012, tree: 0.0035, house: 0.003 };   // wanted size as a share of camera distance
+const BOOST_MIN = { across: 2.5, dam: 1.5 };      // barrages and dams are at least this much thicker than real, so they read close up
+const BOOST_MAX = { dam: 5, across: 14, pump: 12, tree: 40, house: 40 };
 const DAM_TOP_M = 8, DAM_SLOPE = 2.5;
+const DAM_NOMINAL_M = 52, SPILL_PITCH_M = 18, GRAVITY_PITCH_M = 20;   // dam models: crest road top, bay and block pitch
+const DAM_HEIGHT_M = { min: 12, max: 60 };
+const WORK_MAX_SCENE_M = 2000;  // works follow the terrain's exaggeration so crests meet the banks; this only reins in extreme sliders
+const workScale = (heightM, exag) => Math.min(exag, WORK_MAX_SCENE_M / heightM);
 const BUILDING_VERTICAL = 1.5;                       // the city's heights are mostly estimates; a little lift helps them read
-const COLOURS = { earth: '#b19a72', ghost: '#8b5e3c', house: '#d8cdb8', building: ['#efe9dc', '#d9ccb4', '#bfae92'] };
+const COLOURS = { earth: '#cdbf96', riprap: '#c4bcae', road: '#a7a297', ghost: '#8b5e3c', house: '#d8cdb8', building: ['#efe9dc', '#d9ccb4', '#bfae92'] };
 
 const models = {};
 export async function loadModels() {
@@ -46,6 +51,8 @@ function fallbackParts(name) {
                                 { geometry: box(15, 16, 1, 9, 8, -6), material: mat('#3f6f8f') },
                                 { geometry: box(18, 2, 8, 9, 24, 0), material: mat('#9a958b') }];
     case 'barrage_end': return [{ geometry: box(30, 25, 30, 15, 12.5, 5), material: mat('#c9c5bc') }];
+    case 'dam_spillway_bay': return [{ geometry: box(18, 50, 30, 9, 25, 15), material: mat('#c9c5bc') }];
+    case 'dam_gravity_block': return [{ geometry: box(20, 52, 30, 10, 26, 15), material: mat('#b9b1a3') }];
     case 'pumphouse': return [{ geometry: box(120, 30, 40, 0, 15, 0), material: mat('#e7e1d6') }];
     case 'tree_tall': return [{ geometry: new THREE.ConeGeometry(0.22, 1, 5).translate(0, 0.5, 0), material: mat('#3f6b35') }];
     default: return [{ geometry: new THREE.ConeGeometry(0.35, 0.9, 6).translate(0, 0.55, 0), material: mat('#4f7a3a') }];
@@ -92,7 +99,7 @@ export function buildObjects(ctx) {
     const bed = Math.min(...samples);
     const banks = [samples[0], samples[samples.length - 1]];
     const heightM = Math.min(BARRAGE_HEIGHT_M.max, Math.max(BARRAGE_HEIGHT_M.min, Math.min(...banks) - bed));
-    const sy = heightM / BAY.height * exag / 1000;   // model metres -> scene km, exaggerated like the terrain
+    const sy = heightM / BAY.height * workScale(heightM, exag) / 1000;   // model metres -> scene km
     const info = { title: b.n, lines: [b.gates ? `${b.gates} gates${b.est ? ' (estimated from length)' : ''}, ${(b.len / 1000).toFixed(2)} km` : `${(b.len / 1000).toFixed(2)} km, no published gate design`,
                                        b.st, `drawn ${Math.round(heightM)} m high (from the bank heights, approximate)`] };
     const y = yOf(bed);
@@ -117,39 +124,91 @@ export function buildObjects(ctx) {
       pickables.add(wall);
       scaled.push({ kind: 'across', update: (boost) => {
         wall.matrixAutoUpdate = false;
-        wall.matrix.copy(compose(x0, y, z0, angle, length, heightM * exag / 1000, 30 * boost / 1000));
+        wall.matrix.copy(compose(x0, y, z0, angle, length, heightM * workScale(heightM, exag) / 1000, 30 * boost / 1000));
       } });
     }
   }
 
-  // ---- dam embankments along their OSM crest lines ----
-  const damMat = new THREE.MeshStandardMaterial({ color: COLOURS.earth, flatShading: true, side: THREE.DoubleSide });
-  for (const c of vectors.crests) {
-    const pts = [];
-    for (let i = 0; i < c.p.length; i += 2) pts.push([km(c.p[i]), km(c.p[i + 1])]);
-    const grounds = pts.map(([x, z]) => ground(x, z)).filter(Number.isFinite);
-    if (pts.length < 2 || !grounds.length || !c.h) continue;
-    const crestM = Math.min(...grounds) + c.h;
-    const mesh = new THREE.Mesh(new THREE.BufferGeometry(), damMat);
+  // ---- dams: a gated spillway on the river, masonry blocks or an earth embankment on the flanks ----
+  const earthMat = new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide });
+  const earthColours = { wet: new THREE.Color(COLOURS.riprap), top: new THREE.Color(COLOURS.road), dry: new THREE.Color(COLOURS.earth) };
+  for (const d of vectors.dams3d) {
+    const toKm = (p) => { const pts = []; for (let i = 0; i < p.length; i += 2) pts.push([km(p[i]), km(p[i + 1])]); return pts; };
+    const spill = d.spill ? toKm(d.spill) : null;
+    const flanks = d.flanks.map(toKm);
+    const axis = spill ?? flanks.flat();
+    const grounds = axis.map(([x, z]) => ground(x, z)).filter(Number.isFinite);
+    const all = [...(spill ?? []), ...flanks.flat()].map(([x, z]) => ground(x, z)).filter(Number.isFinite);
+    if (!grounds.length || !all.length) continue;
+    const bed = Math.min(...grounds);
+    const heightM = d.h ?? Math.min(DAM_HEIGHT_M.max, Math.max(DAM_HEIGHT_M.min, Math.max(...all) - bed));
+    const vs = workScale(heightM, exag), yTop = yOf(bed) + heightM * vs / 1000;
+    const opacity = d.st === 'proposed' ? 0.45 : 1;
+    const info = { title: d.n, lines: [
+      `${d.masonry ? 'masonry gravity dam' : 'earth dam with a masonry spillway'}, ${(d.len / 1000).toFixed(2)} km long (${d.len_src})`,
+      d.h ? `${d.h} m high` : `height ${Math.round(heightM)} m from the bank heights (approximate)`,
+      d.gates ? `${d.gates} spillway gates${d.gates_est ? ' (estimated)' : ''}` : 'no gated spillway drawn', d.st] };
+
+    if (spill && d.gates > 0) {
+      const [[x0, z0], [x1, z1]] = [spill[0], spill[spill.length - 1]];
+      const length = Math.hypot(x1 - x0, z1 - z0), angle = Math.atan2(-(z1 - z0), x1 - x0);
+      const pitch = length / d.gates, ux = (x1 - x0) / length, uz = (z1 - z0) / length;
+      const sy = heightM / DAM_NOMINAL_M * vs / 1000;
+      const bays = instanced('dam_spillway_bay', d.gates, { opacity });
+      bays.userData.info = info;
+      pickables.add(bays);
+      scaled.push({ kind: 'dam', update: (boost) => {
+        for (let i = 0; i < d.gates; i++) bays.userData.setMatrix(i, compose(x0 + ux * pitch * i, yOf(bed), z0 + uz * pitch * i, angle, pitch / SPILL_PITCH_M, sy, boost / 1000));
+        bays.userData.commit();
+      } });
+    }
+
+    if (d.masonry) {
+      const segments = flanks.flatMap((pts) => pts.slice(1).map((p, i) => [pts[i], p]));
+      if (!segments.length) continue;
+      const blocks = instanced('dam_gravity_block', segments.length, { opacity });
+      blocks.userData.info = info;
+      pickables.add(blocks);
+      scaled.push({ kind: 'dam', update: (boost) => {
+        segments.forEach(([[ax, az], [bx, bz]], i) => {
+          const g = Math.min(...[ground(ax, az), ground(bx, bz)].filter(Number.isFinite));
+          const base = Math.min(yOf(Number.isFinite(g) ? g : bed), yTop - 0.002), len = Math.hypot(bx - ax, bz - az);
+          blocks.userData.setMatrix(i, compose(ax, base, az, Math.atan2(-(bz - az), bx - ax), len / GRAVITY_PITCH_M,
+                                               (yTop - base) / DAM_NOMINAL_M, boost / 1000));
+        });
+        blocks.userData.commit();
+      } });
+      continue;
+    }
+
+    // Earth embankment: stone-pitched upstream face, road on the crest, grassed downstream face.
+    const mesh = new THREE.Mesh(new THREE.BufferGeometry(), opacity < 1 ? Object.assign(earthMat.clone(), { transparent: true, opacity }) : earthMat);
     mesh.castShadow = true;
-    mesh.userData.info = { title: c.n, lines: [`${c.h} m high`, c.st] };
+    mesh.userData.info = info;
     pickables.add(mesh);
-    scaled.push({ kind: 'across', update: (boost) => {
-      const p = [];
-      const top = km(DAM_TOP_M / 2) * boost, base = km(DAM_TOP_M / 2 + DAM_SLOPE * c.h) * boost;
-      const ring = pts.map(([x, z], i) => {
-        const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
-        const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, nx = -(b[1] - a[1]) / len, nz = (b[0] - a[0]) / len;
-        const g = Number.isFinite(ground(x, z)) ? ground(x, z) : crestM - c.h;
-        return { tl: [x + nx * top, yOf(crestM), z + nz * top], tr: [x - nx * top, yOf(crestM), z - nz * top],
-                 bl: [x + nx * base, yOf(Math.min(g, crestM)), z + nz * base], br: [x - nx * base, yOf(Math.min(g, crestM)), z - nz * base] };
-      });
-      for (let i = 1; i < ring.length; i++) {
-        const a = ring[i - 1], b = ring[i];
-        for (const [u, v] of [['tl', 'tr'], ['bl', 'tl'], ['tr', 'br']]) p.push(...a[u], ...b[u], ...a[v], ...a[v], ...b[u], ...b[v]);
+    scaled.push({ kind: 'dam', update: (boost) => {
+      const p = [], c = [];
+      for (const pts of flanks) {
+        const ring = pts.map(([x, z], i) => {
+          const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
+          const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, nx = -(b[1] - a[1]) / len, nz = (b[0] - a[0]) / len;
+          const gy = Math.min(yOf(Number.isFinite(ground(x, z)) ? ground(x, z) : bed), yTop);
+          const rise = (yTop - gy) * 1000 / vs;   // real metres of embankment above the ground here
+          const top = km(DAM_TOP_M / 2) * boost, base = km(DAM_TOP_M / 2 + DAM_SLOPE * rise) * boost;
+          return { tl: [x + nx * top, yTop, z + nz * top], tr: [x - nx * top, yTop, z - nz * top],
+                   bl: [x + nx * base, gy, z + nz * base], br: [x - nx * base, gy, z - nz * base] };
+        });
+        for (let i = 1; i < ring.length; i++) {
+          const a = ring[i - 1], b = ring[i];
+          for (const [u, v, colour] of [['tl', 'tr', earthColours.top], ['bl', 'tl', earthColours.wet], ['tr', 'br', earthColours.dry]]) {
+            p.push(...a[u], ...b[u], ...a[v], ...a[v], ...b[u], ...b[v]);
+            for (let k = 0; k < 6; k++) c.push(colour.r, colour.g, colour.b);
+          }
+        }
       }
       mesh.geometry.dispose();
-      mesh.geometry = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(p, 3));
+      mesh.geometry = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(p, 3))
+        .setAttribute('color', new THREE.Float32BufferAttribute(c, 3));
       mesh.geometry.computeVertexNormals();
     } });
   }
@@ -236,8 +295,8 @@ export function buildObjects(ctx) {
   let lastBoost = {};
   function update(cameraDistanceKm) {
     for (const s of scaled) {
-      const real = { across: 0.03, pump: 0.12, tree: TREE_M / 1000, house: HOUSE_M.w / 1000 }[s.kind];
-      const boost = Math.min(BOOST_MAX[s.kind], Math.max(1, cameraDistanceKm * BOOST[s.kind] / real));
+      const real = { dam: 0.04, across: 0.03, pump: 0.12, tree: TREE_M / 1000, house: HOUSE_M.w / 1000 }[s.kind];
+      const boost = Math.min(BOOST_MAX[s.kind], Math.max(BOOST_MIN[s.kind] ?? 1, cameraDistanceKm * BOOST[s.kind] / real));
       const prev = lastBoost[s.kind + scaled.indexOf(s)];
       if (prev && Math.abs(boost / prev - 1) < 0.08) continue;
       lastBoost[s.kind + scaled.indexOf(s)] = boost;

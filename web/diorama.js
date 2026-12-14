@@ -18,7 +18,6 @@ const COLOURS = {
   river: '#1f6fc4', water: '#5aa6e0', canal: '#c2410c', main: '#9a3412', tunnel: '#7c2d12', building: '#f59e0b',
   pipe: '#d4895a', border: '#41506b', hot: '#b9742b', wallTop: '#a3ad86', wallBottom: '#7a6650',
   link: { operational: '#0f766e', 'in progress': '#f59e0b', planned: '#a855f7' },
-  dam: '#8b5e3c', pumpWall: '#e7e1d6', pumpRoof: '#c2410c',
 };
 const DEBUG = new URLSearchParams(location.search).has('debug');
 
@@ -314,27 +313,8 @@ function buildLines() {
 }
 
 // ---------- works ----------
-function buildWorks() {
-  const group = new THREE.Group();
-  const kmWide = Math.max(region.nx, region.ny) * region.cell / 1000;
-  const s = kmWide / (region.kind === 'state' ? 160 : 120);
-  const damMat = new THREE.MeshStandardMaterial({ color: COLOURS.dam, flatShading: true });
-  const damGhost = new THREE.MeshStandardMaterial({ color: COLOURS.dam, transparent: true, opacity: 0.45 });
-  const place = (obj, x, z, info) => {
-    const m = groundM(x, z);
-    if (!Number.isFinite(m)) return;
-    obj.position.set(x, yOf(m), z);
-    obj.traverse((o) => { o.castShadow = true; o.userData.info = info; });
-    group.add(obj);
-  };
-  const withCrest = new Set(vectors.crests.map((c) => c.n));
-  for (const d of vectors.dams.filter((d) => !withCrest.has(d.n))) {
-    const body = new THREE.Mesh(new THREE.BoxGeometry(s * 1.4, s * 0.55, s * 0.32).translate(0, s * 0.2, 0),
-                                d.st === 'operational' ? damMat : damGhost);
-    place(body, d.x / 1000, d.y / 1000, { title: d.n, lines: [d.k, d.st, d.h ? `${d.h} m high` : ''] });
-  }
-  return group;
-}
+// Dams, barrages and pump houses are built in diorama-objects.js; this group collects what the pointer can pick.
+const buildWorks = () => new THREE.Group();
 
 // ---------- labels ----------
 function buildLabels() {
@@ -526,7 +506,7 @@ async function loadRegion(slug) {
   updateText();
   $('loading').hidden = true;
   if (DEBUG) document.title = `READY ${region.slug}`;
-  if (DEBUG) window.dio = { camera, controls, vectors, region, ground: groundNearM, yOf };
+  if (DEBUG) window.dio = { camera, controls, vectors, region, ground: groundNearM, yOf, scene };
 }
 
 function updateText() {
