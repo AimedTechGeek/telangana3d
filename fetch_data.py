@@ -312,6 +312,30 @@ def fetch_worldcover() -> None:
     print(f"fetched {target.name} ({target.stat().st_size / 1e6:.1f} MB)")
 
 
+OVERTURE_RELEASE = "2026-11-18.0"   # https://stac.overturemaps.org/catalog.json lists the releases
+OVERTURE_BUILDINGS = f"s3://overturemaps-us-west-2/release/{OVERTURE_RELEASE}/theme=buildings/type=building/*"
+HYDERABAD_BBOX = (78.357, 17.31, 78.58, 17.519)   # Hyderabad district (lon/lat), for the diorama's one city
+
+
+def fetch_overture_buildings() -> None:
+    """Building footprints of Hyderabad from Overture Maps (OpenStreetMap plus Microsoft, Google and Esri footprints)."""
+    target = RAW / "overture_buildings_hyderabad.parquet"
+    if target.exists():
+        print(f"cached  {target.name}")
+        return
+    import duckdb
+    xmin, ymin, xmax, ymax = HYDERABAD_BBOX
+    con = duckdb.connect()
+    con.execute("INSTALL httpfs; LOAD httpfs; INSTALL spatial; LOAD spatial; SET s3_region='us-west-2';")
+    con.execute(f"""
+        COPY (SELECT id, height, num_floors, class, ST_AsWKB(geometry) AS wkb
+              FROM read_parquet('{OVERTURE_BUILDINGS}', hive_partitioning = 1)
+              WHERE bbox.xmin > {xmin} AND bbox.xmax < {xmax} AND bbox.ymin > {ymin} AND bbox.ymax < {ymax})
+        TO '{target.as_posix()}' (FORMAT parquet)""")
+    count = con.execute(f"SELECT count(*) FROM '{target.as_posix()}'").fetchone()[0]
+    print(f"fetched {target.name}: {count:,} buildings")
+
+
 # Places named by the proposal's multi-stage trunk systems that are not on the map yet: stage reservoirs
 # of existing schemes that have no Wikipedia page and towns that would name new balancing reservoirs.
 # Nominatim (OpenStreetMap, ODbL) gives a village or town centre, which stands in for the site.
@@ -401,3 +425,4 @@ if __name__ == "__main__":
     fetch_worldcover()
     fetch_proposal_places()
     fetch_cropland()
+    fetch_overture_buildings()

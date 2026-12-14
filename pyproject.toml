@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Telangana 3D terrain map and terrain block rendered with forge3d"
 requires-python = ">=3.12"
 dependencies = [
+    "duckdb>=2.0.1",
     "forge3d>=1.44.0",
     "geopandas>=1.2.0",
     "matplotlib>=3.11.2",

@@ -3,6 +3,7 @@
 // (web/data/diorama/); one scene unit is one kilometre, x east, z south, y up.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { loadModels, buildObjects } from './diorama-objects.js';
 
 const DATA = 'data/diorama/';
 const STATE_SLUG = 'telangana';
@@ -44,7 +45,7 @@ sun.shadow.bias = -0.0004;
 sun.shadow.normalBias = 0.02;
 scene.add(sun, sun.target);
 
-let manifest = null, region = null, grid = null, vectors = null, root = null, topology = null;
+let manifest = null, region = null, grid = null, vectors = null, root = null, topology = null, objects = null, buildings = null;
 let exag = 10, mode = 'works', hotDistrict = null, hotMesh = null, labels = [];
 const labelBox = $('labels');
 
@@ -232,7 +233,7 @@ function smoothedSlopes(pts) {
 }
 
 function ribbonGeometry(lines, widthOf, colourOf, { dash = () => false, slopes = false } = {}) {
-  const pos = [], col = [];
+  const pos = [], col = [], side = [];
   const lift = LINE_LIFT_M * exag / 1000;
   for (const line of lines) {
     const raw = line.p, pts = [];
@@ -255,9 +256,12 @@ function ribbonGeometry(lines, widthOf, colourOf, { dash = () => false, slopes =
       const ly = yOf(groundM(lx, lz) || pts[i][2]) + lift, ry = yOf(groundM(rx, rz) || pts[i][2]) + lift;
       const cy = yOf(pts[i][2]) + lift;
       const c = slope ? rampColour(GRADIENT_STOPS, slope[i]) : base;
-      const cur = { l: [lx, Math.max(ly, cy), lz], r: [rx, Math.max(ry, cy), rz], c };
+      // Each vertex sits on the centre line at its edge's height; `side` holds the offset to the edge, which the
+      // shader shrinks close up so a line does not turn into a band hundreds of metres wide.
+      const cur = { l: [x, Math.max(ly, cy), z], r: [x, Math.max(ry, cy), z], ls: [lx - x, 0, lz - z], rs: [rx - x, 0, rz - z], c };
       if (prev && !(isDash && i % 2 === 0)) {
         pos.push(...prev.l, ...cur.l, ...prev.r, ...prev.r, ...cur.l, ...cur.r);
+        side.push(...prev.ls, ...cur.ls, ...prev.rs, ...prev.rs, ...cur.ls, ...cur.rs);
         for (const cc of [prev.c, cur.c, prev.c, prev.c, cur.c, cur.c]) col.push(cc.r, cc.g, cc.b);
       }
       prev = cur;
@@ -266,13 +270,24 @@ function ribbonGeometry(lines, widthOf, colourOf, { dash = () => false, slopes =
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setAttribute('side', new THREE.Float32BufferAttribute(side, 3));
   return g;
 }
 
 function ribbonMesh(geometry, order, opacity = 1) {
   const mat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: opacity < 1, opacity,
                                             polygonOffset: true, polygonOffsetFactor: -2 - order, polygonOffsetUnits: -4 - order });
+  const fullWidthAt = Math.max(region.nx, region.ny) * region.cell / 1000 * 0.6;   // camera distance where lines get their full width
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec3 side;')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vec3 centreWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+        transformed += side * clamp(distance(cameraPosition, centreWorld) / ${fullWidthAt.toFixed(3)}, 0.015, 1.0);`);
+  };
+  mat.customProgramCacheKey = () => `ribbon-${fullWidthAt.toFixed(3)}`;
   const mesh = new THREE.Mesh(geometry, mat);
+  mesh.frustumCulled = false;
   mesh.renderOrder = order;
   return mesh;
 }
@@ -287,7 +302,7 @@ function buildLines() {
   const canalColour = (c) => (c.c ? COLOURS.building : c.k === 'tunnel' ? COLOURS.tunnel : c.k === 'main' ? COLOURS.main : COLOURS.canal);
   group.add(ribbonMesh(ribbonGeometry(vectors.canals, (c) => unit * (c.k === 'main' ? 0.9 : 0.55), canalColour,
                                       { dash: (c) => c.k === 'tunnel', slopes }), 2));
-  group.add(ribbonMesh(ribbonGeometry(vectors.conduits, () => unit * 0.6, (c) => (c.c ? COLOURS.building : c.k === 'tunnel' ? COLOURS.tunnel : COLOURS.pipe),
+  group.add(ribbonMesh(ribbonGeometry(vectors.conduits, () => unit * 0.4, (c) => (c.c ? COLOURS.building : c.k === 'tunnel' ? COLOURS.tunnel : COLOURS.pipe),
                                       { dash: (c) => c.k === 'tunnel' }), 3));
   group.add(ribbonMesh(ribbonGeometry(vectors.links, () => unit * 1.3, (l) => COLOURS.link[l.st] ?? COLOURS.link.planned,
                                       { dash: (l) => l.st !== 'operational' }), 4, 0.9));
@@ -305,8 +320,6 @@ function buildWorks() {
   const s = kmWide / (region.kind === 'state' ? 160 : 120);
   const damMat = new THREE.MeshStandardMaterial({ color: COLOURS.dam, flatShading: true });
   const damGhost = new THREE.MeshStandardMaterial({ color: COLOURS.dam, transparent: true, opacity: 0.45 });
-  const wallMat = new THREE.MeshStandardMaterial({ color: COLOURS.pumpWall, flatShading: true });
-  const roofMat = new THREE.MeshStandardMaterial({ color: COLOURS.pumpRoof, flatShading: true });
   const place = (obj, x, z, info) => {
     const m = groundM(x, z);
     if (!Number.isFinite(m)) return;
@@ -314,16 +327,11 @@ function buildWorks() {
     obj.traverse((o) => { o.castShadow = true; o.userData.info = info; });
     group.add(obj);
   };
-  for (const d of vectors.dams) {
+  const withCrest = new Set(vectors.crests.map((c) => c.n));
+  for (const d of vectors.dams.filter((d) => !withCrest.has(d.n))) {
     const body = new THREE.Mesh(new THREE.BoxGeometry(s * 1.4, s * 0.55, s * 0.32).translate(0, s * 0.2, 0),
                                 d.st === 'operational' ? damMat : damGhost);
     place(body, d.x / 1000, d.y / 1000, { title: d.n, lines: [d.k, d.st, d.h ? `${d.h} m high` : ''] });
-  }
-  for (const p of vectors.pumps) {
-    const house = new THREE.Group();
-    house.add(new THREE.Mesh(new THREE.BoxGeometry(s * 0.7, s * 0.4, s * 0.5).translate(0, s * 0.2, 0), wallMat));
-    house.add(new THREE.Mesh(new THREE.ConeGeometry(s * 0.5, s * 0.25, 4).rotateY(Math.PI / 4).translate(0, s * 0.52, 0), roofMat));
-    place(house, p.x / 1000, p.y / 1000, { title: p.n, lines: [p.s, p.st, p.pw] });
   }
   return group;
 }
@@ -352,6 +360,7 @@ function buildLabels() {
   } else {
     for (const c of vectors.cities) add(`${c.n} · ${fmt(c.e)} m`, c.x / 1000, c.y / 1000, 'city');
     for (const d of vectors.dams) add(d.n, d.x / 1000, d.y / 1000, 'work');
+    for (const b of vectors.barrages) add(b.n, (b.p[0] + b.p[2]) / 2000, (b.p[1] + b.p[3]) / 2000, 'work');
     for (const p of vectors.pumps) add(p.n, p.x / 1000, p.y / 1000, 'work');
   }
   for (const l of labels) l.y = Number.isFinite(groundM(l.x, l.z)) ? groundM(l.x, l.z) : region.min;
@@ -431,8 +440,10 @@ function handleMove() {
   pointer.set(sx / rect.width * 2 - 1, -sy / rect.height * 2 + 1);
   raycaster.setFromCamera(pointer, camera);
   const hit = raycaster.intersectObjects(root.userData.works.children, true)[0];
-  if (hit?.object.userData.info) {
-    const { title, lines } = hit.object.userData.info;
+  const info = hit && (hit.object.userData.info ?? hit.object.parent?.userData.info
+                       ?? hit.object.parent?.userData.infoOf?.(hit.instanceId));
+  if (info) {
+    const { title, lines } = info;
     showTip(sx, sy, title, lines);
     return;
   }
@@ -463,7 +474,7 @@ function frameCamera() {
   controls.target.set(W / 2 - size * 0.12, yOf((region.min + region.max) / 2) * 0.4, H / 2 + size * 0.04);
   camera.position.set(controls.target.x - size * 0.05, size * 0.86, controls.target.z + size * 1.08);
   camera.near = size / 500; camera.far = size * 20; camera.updateProjectionMatrix();
-  controls.minDistance = size * 0.08; controls.maxDistance = size * 4;
+  controls.minDistance = size * 0.004; controls.maxDistance = size * 4;
   sun.position.set(W / 2 - size, size * 1.2, H / 2 - size * 0.6);
   sun.target.position.set(W / 2, 0, H / 2);
   Object.assign(sun.shadow.camera, { left: -size * 0.9, right: size * 0.9, top: size * 0.9, bottom: -size * 0.9, near: size * 0.1, far: size * 4 });
@@ -483,10 +494,14 @@ function rebuild(keepCamera = false) {
   const works = buildWorks();
   root.add(works);
   root.userData.works = works;
+  objects = buildObjects({ region, vectors, ground: groundNearM, yOf, exag, buildings });
+  root.add(objects.group);
+  works.add(objects.pickables);
   scene.add(root);
   root.updateMatrixWorld();
   buildLabels();
   if (!keepCamera) frameCamera();
+  objects.update(camera.position.distanceTo(controls.target));
 }
 
 let waterTexture = null, loadToken = 0;
@@ -495,13 +510,14 @@ async function loadRegion(slug) {
   const meta = manifest.regions.find((r) => r.slug === slug) ?? manifest.regions[0];
   $('loading').hidden = false;
   tip.hidden = true;
-  const [buf, vec, tex] = await Promise.all([
+  const [buf, vec, tex, bld] = await Promise.all([
     fetch(`${DATA}${meta.slug}.bin`).then((r) => r.arrayBuffer()),
     fetch(`${DATA}${meta.slug}.json`).then((r) => r.json()),
     new THREE.TextureLoader().loadAsync(`${DATA}${meta.slug}.png`),
+    meta.buildings ? fetch(`${DATA}${meta.slug}.buildings.bin`).then((r) => r.arrayBuffer()) : null,
   ]);
   if (token !== loadToken) return;
-  region = meta; grid = new Int16Array(buf); vectors = vec; topology = null;
+  region = meta; grid = new Int16Array(buf); vectors = vec; topology = null; buildings = bld ? new Int16Array(bld) : null;
   tex.flipY = false; tex.colorSpace = THREE.NoColorSpace; tex.anisotropy = 4; tex.needsUpdate = true;
   waterTexture?.dispose(); waterTexture = tex;
   exag = defaultExaggeration(region);
@@ -510,6 +526,7 @@ async function loadRegion(slug) {
   updateText();
   $('loading').hidden = true;
   if (DEBUG) document.title = `READY ${region.slug}`;
+  if (DEBUG) window.dio = { camera, controls, vectors, region, ground: groundNearM, yOf };
 }
 
 function updateText() {
@@ -572,7 +589,7 @@ addEventListener('resize', resize);
 function frame() {
   requestAnimationFrame(frame);
   controls.update();
-  if (root) { handleMove(); placeLabels(); }
+  if (root) { handleMove(); placeLabels(); objects.update(camera.position.distanceTo(controls.target)); }
   renderer.render(scene, camera);
 }
 
@@ -586,6 +603,7 @@ $('district-list').replaceChildren(...manifest.regions.filter((r) => r.kind === 
   li.append(a);
   return li;
 }));
+await loadModels();
 resize();
 frame();
 await loadRegion(slugFromHash());
