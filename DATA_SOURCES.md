@@ -678,7 +678,8 @@ announced, not a forecast.
   `links.geojson`.
 - **Pump houses that OSM maps without a name.** These are identified by where they stand, using Nominatim place
   positions, and by the conduits that start and end at them:
-  - way 817356434, 0.5 km from the Medaram sub-station in Dharmaram mandal: Nandi pump house (Package 6);
+  - way 817356434, 0.9 km from the Medaram sub-station in Dharmaram mandal (way 817356433 beside it, 0.3 km, is
+    tagged as a substation): Nandi pump house (Package 6);
   - way 817356439, at the end of the conduits from Medaram, 8 km west of Ramadugu: Gayatri pump house (Laxmipur,
     Package 8, underground);
   - node 12720470788, 0.9 km from Tukkapur: Tukkapur pump house (Package 12, which lifts Ranganayaka Sagar water into

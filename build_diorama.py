@@ -398,14 +398,18 @@ KLIS_PUMP_HOUSES = {
 }
 KLIS_WAYPOINTS = {817356430: "Link II intake on the Yellampalli reservoir"}
 # The stops water passes on each link, in order. Between stops the route follows mapped OSM conduits and canals where
-# they join up and is a straight, schematic piece where they do not.
+# they join up and is a straight, schematic piece where they do not. "canal:<name>" is the point of that OSM canal
+# nearest the previous stop (Gayatri delivers into the SRSP Flood Flow Canal, which carries the water to Mid Manair).
+# A route ends where it reaches the target's reservoir rather than at the dam.
 KLIS_ROUTES = {
     ("Medigadda Barrage", "Saraswati Barrage"): ["Lakshmi pump house", "Saraswati Barrage"],
     ("Saraswati Barrage", "Parvati Barrage"): ["Saraswathi pump house", "Parvati Barrage"],
     ("Parvati Barrage", "Sripada Yellampalli Project"): ["Parvathii pump house", "Sripada Yellampalli Project"],
     ("Sripada Yellampalli Project", "Mid Manair Dam"): ["osm:817356430", "Nandi pump house (Medaram)", "Gayatri pump house (Laxmipur)",
-                                                       "Mid Manair Dam"],
+                                                       "canal:SRSP Flood Flow Canal", "Mid Manair Dam"],
+    ("Mid Manair Dam", "Ranganayaka Sagar"): ["Mid Manair Dam", "Ranganayaka Sagar"],
     ("Ranganayaka Sagar", "Mallanna Sagar"): ["Ranganayaka Sagar", "Tukkapur pump house", "Mallanna Sagar"],
+    ("Mallanna Sagar", "Konda Pochamma Sagar"): ["Mallanna Sagar", "Konda Pochamma Sagar"],
 }
 # Status as of 2025, where it differs from "operational" in the link table.
 KLIS_LINK_I = ("Medigadda Barrage", "Saraswati Barrage", "Parvati Barrage")
@@ -415,6 +419,9 @@ KLIS_LINK_II_NOTE = "lifted in season since Aug 2025 (Nandi and Gayatri pump hou
 ROUTE_CORRIDOR_M = 3000.0   # mapped lines this close to the straight line between two stops may carry the route,
 ROUTE_CORRIDOR_SHARE = 0.3  # or within this share of the stops' distance (a canal winds more on a long leg)
 ROUTE_GAP_M = 2500.0        # longest schematic jump between mapped lines
+ROUTE_STOP_REACH_M = 8000.0 # a stop (a dam, a pump house) may be up to this far from the nearest mapped line; it reaches
+                            # only a little past that line, so a stop beside a canal does not cut across to a later stretch
+POOL_REACH_M = 500.0        # a route that comes this close to the target's reservoir ends there
 ROUTE_GAP_COST = 3.0        # a schematic metre costs this many mapped metres, so mapped lines win when they go the right way
 ROUTE_CANAL_COST = 1.3      # plain canals cost a little more than KLIS conduits
 
@@ -452,8 +459,13 @@ def route_between(a: Point, b: Point, lines: list[tuple[LineString, str]]) -> li
     link(start, goal, a.distance(b) * ROUTE_GAP_COST, "gap")
     points = [Point(xy) for xy in nodes]
     tree = STRtree(points)
+    def stop_reach(i):
+        others = [k for k in tree.query(points[i].buffer(ROUTE_STOP_REACH_M)) if int(k) not in (start, goal)]
+        nearest = min((points[i].distance(points[int(k)]) for k in others), default=ROUTE_STOP_REACH_M)
+        return min(ROUTE_STOP_REACH_M, max(ROUTE_GAP_M, nearest + ROUTE_GAP_M / 2))
     for i in ends + [start, goal]:
-        for j in tree.query(points[i].buffer(ROUTE_GAP_M)):
+        reach = stop_reach(i) if i in (start, goal) else ROUTE_GAP_M
+        for j in tree.query(points[i].buffer(reach)):
             j = int(j)
             if j != i:
                 link(i, j, math.dist(nodes[i], nodes[j]) * ROUTE_GAP_COST, "gap")
@@ -483,7 +495,7 @@ def route_between(a: Point, b: Point, lines: list[tuple[LineString, str]]) -> li
 
 
 def route_klis(links: gpd.GeoDataFrame, dams: gpd.GeoDataFrame, pumps: gpd.GeoDataFrame,
-               conduits: gpd.GeoDataFrame, canals: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+               conduits: gpd.GeoDataFrame, canals: gpd.GeoDataFrame, water: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     """Replace the schematic arcs of the KLIS links in KLIS_ROUTES by routes through their pump houses along the mapped
     conduits, one row per piece (column via: main, tunnel, canal or gap), and set the 2025 status of each KLIS link."""
     stations = osm_klis_stations()
@@ -504,19 +516,40 @@ def route_klis(links: gpd.GeoDataFrame, dams: gpd.GeoDataFrame, pumps: gpd.GeoDa
         if not stops:
             rows.append(row)
             continue
-        missing = [s for s in stops if s not in places]
+        missing = [s for s in stops if s not in places and not s.startswith("canal:")]
         if missing:
             print(f"  warning: KLIS route {row['from']} -> {row['to']} kept schematic, unknown stop(s) {missing}")
             rows.append(row)
             continue
         mapped = gap = 0.0
+        pieces, previous = [], places[stops[0]]
         for a, b in zip(stops, stops[1:]):
-            for coords, kind in route_between(places[a], places[b], lines):
-                piece = LineString(coords)
-                mapped, gap = (mapped, gap + piece.length) if kind == "gap" else (mapped + piece.length, gap)
-                rows.append(dict(row, geometry=piece, via=kind))
+            here = places.get(a, previous)
+            there = canal_point(canals, b, here) if b.startswith("canal:") else places[b]
+            pieces += route_between(here, there, lines)
+            previous = there
+        pool = target_pool(water, places[stops[-1]])
+        while pool is not None and len(pieces) > 1 and pieces[-1][1] == "gap" and Point(pieces[-1][0][0]).distance(pool) < POOL_REACH_M:
+            pieces.pop()   # already at the reservoir: no schematic hop across it to the dam
+        for coords, kind in pieces:
+            piece = LineString(coords)
+            mapped, gap = (mapped, gap + piece.length) if kind == "gap" else (mapped + piece.length, gap)
+            rows.append(dict(row, geometry=piece, via=kind))
         print(f"  KLIS {row['from']} -> {row['to']}: {mapped / 1000:.1f} km on mapped conduits, {gap / 1000:.1f} km schematic")
     return gpd.GeoDataFrame(rows, geometry="geometry", crs=TARGET_CRS)
+
+
+def canal_point(canals: gpd.GeoDataFrame, stop: str, near: Point) -> Point:
+    named = canals[canals["name"] == stop.removeprefix("canal:")]
+    if named.empty:
+        raise SystemExit(f"KLIS route stop {stop}: no OSM canal of that name")
+    return nearest_points(named.geometry.union_all(), near)[0]
+
+
+def target_pool(water: gpd.GeoDataFrame, dam: Point):
+    """The largest reservoir or tank within 2 km of a dam or barrage, or None."""
+    near = water[water.distance(dam) < 2000]
+    return near.geometry.iloc[int(np.argmax(near.area.to_numpy()))] if len(near) else None
 
 
 def klis_pump_houses() -> gpd.GeoDataFrame:
@@ -773,7 +806,7 @@ def load_layers(districts: gpd.GeoDataFrame) -> dict:
     link_i = pumps["name"].isin(["Lakshmi pump house", "Saraswathi pump house", "Parvathii pump house"])
     pumps.loc[link_i, "status"] = "idle"
     conduits = read_layer("conduits.geojson")
-    links = route_klis(read_layer("links.geojson"), dams, pumps, conduits, canals)
+    links = route_klis(read_layer("links.geojson"), dams, pumps, conduits, canals, water)
     pumps["heading"] = [pump_heading(p, links[links["via"] != "gap"] if (links["via"] != "gap").any() else links) for p in pumps.geometry]
     crests = read_layer("dam_lines.geojson")
     trees, built = load_cover()
