@@ -15,6 +15,7 @@ Sources (all public, no auth):
 - India-WRIS groundwater level readings of the CGWB and Telangana Ground Water Department
   monitoring wells (manual network), via the India Data Portal datastore mirror
 - ESA WorldCover 2021 land cover (10 m), read at 320 m from the cloud-optimised tiles
+- CWC National Register of Large Dams 2019, Telangana table (official dam heights, years, types)
 """
 from __future__ import annotations
 
@@ -336,6 +337,67 @@ def fetch_overture_buildings() -> None:
     print(f"fetched {target.name}: {count:,} buildings")
 
 
+CWC_NRLD_URL = "https://cwc.gov.in/sites/default/files/nrld06042019.pdf"   # National Register of Large Dams 2019, 41 MB
+# Column bands (x0 in PDF points) of the numeric fields on the Telangana pages: blank cells stay blank only
+# when each character is placed by position, because plain text extraction closes the gaps.
+NRLD_COLUMNS = (("height_m", 530, 588), ("length_m", 588, 608), ("volume_m3", 608, 633),
+                ("gross_storage_m3", 633, 665), ("area_m2", 665, 695), ("effective_storage_m3", 695, 728),
+                ("purpose", 728, 746), ("spillway_m3s", 746, 800))
+NRLD_IDENTITY = re.compile(
+    r"(\d+) (TL\w{8}) (.+?) (Telangana .+?|-|Andhra Pradesh .+?) (\d+)° (\d+) ' ([\d.]+)\" (\d+)° (\d+) ' ([\d.]+)\" "
+    r"(?:(\d{4}) )?(\S+) (.+?) (II|III|IV|V) (\S+)")
+NRLD_TELANGANA_DAMS = 184   # the register's own state summary: 168 completed + 16 under construction
+
+
+def fetch_cwc_nrld() -> None:
+    """Telangana's rows of the CWC National Register of Large Dams 2019 as a CSV (official heights, years, types)."""
+    target = RAW / "cwc_nrld_2019_telangana.csv"
+    if target.exists():
+        print(f"cached  {target.name}")
+        return
+    import pdfplumber
+    from pypdf import PdfReader   # its text keeps the name and coordinate fields in order; pdfplumber interleaves them
+    pdf_path = RAW / "cwc_nrld_2019.pdf"
+    download(CWC_NRLD_URL, pdf_path, headers={"User-Agent": "Mozilla/5.0"})
+    identity, numbers = {}, []
+    reader = PdfReader(pdf_path)
+    with pdfplumber.open(pdf_path) as pdf:
+        for number, page in enumerate(pdf.pages, start=1):
+            text = reader.pages[number - 1].extract_text() or ""
+            if "TL47" not in text:
+                continue
+            for line in text.splitlines():
+                m = NRLD_IDENTITY.match(line)
+                if m:
+                    g = m.groups()
+                    identity[g[1]] = {
+                        "pic": g[1], "name": g[2], "operator": "" if g[3] == "-" else re.sub(r"^Telangana ", "", g[3]),
+                        "lat": round(int(g[4]) + int(g[5]) / 60 + float(g[6]) / 3600, 5),
+                        "lon": round(int(g[7]) + int(g[8]) / 60 + float(g[9]) / 3600, 5),
+                        "year": g[10] or "", "basin": g[11], "river_city": g[12], "seismic_zone": g[13], "dam_type": g[14]}
+            lines: dict[int, list] = {}
+            for char in page.chars:
+                lines.setdefault(round(char["top"]), []).append(char)
+            for top, chars in sorted(lines.items()):
+                m = re.match(r"(TL\w{8})", "".join(c["text"] for c in sorted(chars, key=lambda c: c["x0"]) if 110 <= c["x0"] < 300))
+                if not m:
+                    continue
+                near = sorted((c for t, cs in lines.items() if abs(t - top) <= 2 for c in cs), key=lambda c: c["x0"])
+                row = {"pic": m.group(1), "pdf_page": number}
+                for key, left, right in NRLD_COLUMNS:
+                    value = "".join(c["text"] for c in near if left <= c["x0"] < right).strip()
+                    row[key] = re.sub(r"[^0-9.]", "", value) if key == "height_m" else value   # the type column runs into it
+                numbers.append(row)
+    if len(numbers) != NRLD_TELANGANA_DAMS or any(r["pic"] not in identity for r in numbers):
+        raise RuntimeError(f"NRLD parse: {len(numbers)} rows, {len(identity)} identities; expected {NRLD_TELANGANA_DAMS}")
+    fields = list(next(iter(identity.values()))) + [key for key, _, _ in NRLD_COLUMNS] + ["pdf_page"]
+    with target.open("w", newline="", encoding="utf-8") as out:
+        writer = csv.DictWriter(out, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows({**identity[r["pic"]], **r} for r in numbers)
+    print(f"fetched {target.name}: {len(numbers)} dams")
+
+
 # Places named by the proposal's multi-stage trunk systems that are not on the map yet: stage reservoirs
 # of existing schemes that have no Wikipedia page and towns that would name new balancing reservoirs.
 # Nominatim (OpenStreetMap, ODbL) gives a village or town centre, which stands in for the site.
@@ -426,3 +488,4 @@ if __name__ == "__main__":
     fetch_proposal_places()
     fetch_cropland()
     fetch_overture_buildings()
+    fetch_cwc_nrld()

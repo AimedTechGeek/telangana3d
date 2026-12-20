@@ -246,8 +246,8 @@ public and were downloaded by `fetch_data.py` into `data/raw/` (not committed);
   barrage or anicut, plus Sripada Yellampalli by explicit override, because
   the infobox type codes proved unreliable.
 - **Caveats:** heights are as stated by each article and are not all measured
-  the same way; Nizam Sagar's 95.72 m could not be confirmed from an official
-  source. Medigadda, Saraswati (Annaram) and Parvati (Sundilla) barrages have
+  the same way. The official register (section 6l) gives Nizam Sagar 47.72 m,
+  not the article's 95.72 m, and lower heights for the Manair dams. Medigadda, Saraswati (Annaram) and Parvati (Sundilla) barrages have
   no height on Wikipedia.
 
 ## 6b. OpenStreetMap dams of the Kaleshwaram reservoirs
@@ -493,9 +493,10 @@ announced, not a forecast.
   (tabled 15 February 2024), Chapter V "Execution",
   https://cag.gov.in/en/audit-report/details/119583 (chapter PDF:
   https://cag.gov.in/uploads/download_audit_report/2024/08_Chapter-V_Execution-of-Kaleshwaram-Project-065cdab5633b085.36569039.pdf).
-  The chapter PDF could not be re-downloaded on 2026-10-24 (HTTP 404 from the
-  CAG site), so these two rows were taken from the user's transcription of
-  the audit and should be re-checked against the report.
+  Both rows were checked against the chapter PDF on 2026-12-19 (paragraph
+  5.5.2, "Poor progress in creation of distributary network"): they match the
+  report exactly. The PDF answered HTTP 404 on 2026-10-24 and now redirects to
+  the CAG's CloudFront copy.
 - **Caveats:** an audited historical snapshot, not a 2026 completion total;
   "completed" excavation does not mean a canal is lined, operational or
   connected to fields; the CAG planned total (1,566 km of main canals) differs
@@ -630,6 +631,35 @@ announced, not a forecast.
 - **Processing** (`build_groundwater` in `build_web_data.py`): readings of exactly 0 are dropped, because the state network writes 0 for a missing reading (two thirds of its rows before 2015), as are the two readings above 100 m; stations are assigned to geoBoundaries districts by location; readings dated May are the pre-monsoon season. "Before 2014" is the mean of a well's May readings of 2010–14, "After 2014" the mean of May 2015–23, each needing at least two seasons; change = before − after, so a positive number means the water table rose. 1,605 wells inside the state have at least one window (945 CGWB, 660 state department), 748 have both. The year-by-year state curve averages each well's deviation from its own long-run mean over the 563 wells with ten or more May readings, so the growth of the network (about 500 CGWB wells in 2010, 1,000 from 2014) does not masquerade as a change in level. The export has no statewide May survey in 2020 and 2021, and the state network's readings end in 2019.
 - **Result:** the 748 paired wells stood 11.0 m below ground in May 2010–14 and 12.5 m in May 2015–23, a median change of −0.9 m, with 217 wells rising. The curve shows why: pre-monsoon levels were deepest in May 2016 (14.9 m) and May 2019 (14.6 m), in and after the 2015–18 drought years, and recovered to about 9.0 m in May 2022 and 2023 after the very wet 2020–22 monsoons, close to the May 2014 level (9.6 m). The government's reported rise of "more than 4 metres" (Dynamic Ground Water Resources of Telangana 2023, Deccan Chronicle, 1 October 2023) compares 2013 with 2023 and uses the state's 1,771-piezometer network, which is not in the public export after 2019; it is quoted in the card as a claim, not reproduced.
 - **Limits:** a well mean over two to nine seasons is noisy, and a district figure is the mean of its paired wells, from 7 in Narayanpet and Wanaparthy to 52 in Rangareddy. CGWB dug wells and state-department bore wells tap different depths, so levels differ between agencies and districts for reasons other than recharge. Levels follow the monsoon far more than any project; the map shows change, not cause. The CGWB Ground Water Year Books for Telangana (2014-15, 2020-21, 2023-24, https://cgwb.gov.in/cgwbpnm/publications) were used to check magnitudes; they publish district ranges and percentages, not means.
+
+## 6l. CWC National Register of Large Dams 2019 (official dam register)
+
+- **What:** Central Water Commission, *National Register of Large Dams*,
+  June 2019, https://cwc.gov.in/sites/default/files/nrld06042019.pdf (41 MB,
+  not committed). The Telangana table (PDF pages 281-287) lists 184 dams with
+  the register's identifier (PIC), name, operator, coordinates, year of
+  completion, basin, river, seismic zone, dam type, height above the lowest
+  foundation, crest length, volume, gross and effective storage, reservoir
+  area, purpose and design spillway capacity.
+- **How:** `fetch_data.py` (`fetch_cwc_nrld`) reads names and coordinates with
+  pypdf and the numeric columns with pdfplumber by character position, so that
+  blank cells stay blank, and checks the row count against the register's own
+  state summary (168 completed + 16 under construction = 184). Output:
+  `data/raw/cwc_nrld_2019_telangana.csv` (committed).
+- **Terms:** Government of India publication; cite the CWC.
+- **Used for:** nothing on the map yet; it is the reference for checking the
+  Wikipedia heights and years (section 6). Of the map's dams, 16 match a
+  register entry within 3 km; heights agree within 1 m for 7 of the 13 that
+  have a height on both sides. The exceptions: Nizam Sagar 47.72 m (Wikipedia
+  96), Mid Manair 30 m (45), Lower Manair 26.8 m (41), Upper Manair 20.3 m
+  (31), Osman Sagar 41 m (36) and Taliperu 20 m (25). The register measures
+  from the lowest foundation, which is normally more than the height above the
+  river bed, so a lower register value points to an error in the article.
+  Dindi (25 m), Singotam (14 m) and Sarala Sagar (12 m) have no height on the
+  map; the register supplies one.
+- **Not obtained:** the 2023 register. `nrld-2023.pdf` returns 404 and the
+  CWC publications page (https://cwc.gov.in/publication/nrld) links only the
+  2018 and 2019 editions.
 
 ## 6k. Land cover (ESA WorldCover 2021)
 

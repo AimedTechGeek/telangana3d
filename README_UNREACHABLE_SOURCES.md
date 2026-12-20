@@ -24,6 +24,27 @@ Status: **open** = never obtained, the map says so; **worked around** =
 obtained from another source or by another route; **resolved** = a retry or
 different URL worked.
 
+## Retry of 19 December 2026
+
+Every open or worked-around source below was tried again from the build
+machine (`curl`, 40 s limit, redirects followed). Results:
+
+| Source | 19 Dec result | What was fetched | Status now |
+|---|---|---|---|
+| CAG Kaleshwaram Chapter V PDF | 200, redirects to the CAG's CloudFront copy (7 MB) | The two canal-completion rows checked against para 5.5.2: they match the user's transcription exactly | **resolved** |
+| CWC National Register of Large Dams 2019 | 200 (41 MB) | Telangana table, 184 dams → `data/raw/cwc_nrld_2019_telangana.csv` (`DATA_SOURCES.md` 6l) | **resolved** |
+| CWC National Register of Large Dams 2023 | 404; https://cwc.gov.in/publication/nrld links only the 2018 and 2019 editions | – | **open** |
+| Wayback copy of the 2016 register | 200 (4 MB) | Downloaded; superseded by the 2019 register, not used | resolved, not needed |
+| irrigation.telangana.gov.in | 200, redirects to a 815-byte shell page | Nothing usable | reachable, nothing new |
+| telangana.gov.in/mission-kakatiya | 200 | Background prose only; no phase counts or tank list | reachable, nothing new |
+| tweb.telangana.gov.in, gwd.telangana.gov.in (+ the July 2025 PDF), groundwater.telangana.gov.in | HTTP 000 from the build machine; the fetch service timed out connecting to 45.127.64.12:443 | – | **open** |
+| missionkakatiya.cgg.gov.in | HTTP 000 (domain gone) | – | **open** |
+| Wayback copy of the Mission Kakatiya portal | home page and `/missionkakatiya` 200; other subpages 429 (rate limit); the CDX index answered "Temporarily Offline" | A chart on `/missionkakatiya`: 46,530 tanks in total, 9,306 proposed for phase 1. No tank-wise list | **open** for the tank list |
+| indiawris.gov.in | 200, a browser app; arc.indiawris.gov.in 403 | Nothing (data API is POST-only, not scraped) | still worked around |
+| data.gov.in | 200 | Not needed: the India Data Portal mirror already supplies the readings | still worked around |
+| India Data Portal telemetric groundwater | Any count or bounding-box query still "took too long"; a plain filter on `agency_name = Telangana GW` without a total works (readings from November 2022, e.g. Boath_1) | Not pulled: its size cannot be counted | **open** |
+| Overpass: overpass-api.de / kumi / private.coffee / maps.mail.ru | 000 (this machine is banned) / 500 / 500 / 200 | Not re-fetched: the committed snapshots and Overture cover the needs | still worked around |
+
 ---
 
 ## 1. Telangana state government portals
@@ -67,8 +88,8 @@ and the fetch service (DNS EAI_AGAIN), on every attempt over three days.
 
 | URL | Tried | Error | Needed for | Status |
 |---|---|---|---|---|
-| https://cag.gov.in/uploads/download_audit_report/2024/08_Chapter-V_Execution-of-Kaleshwaram-Project-065cdab5633b085.36569039.pdf | 24 Oct, fetch service | HTTP 404 Not Found | CAG Performance Audit of Kaleshwaram, Report 1 of 2024, Chapter V: completed canal lengths (897 of 1,566 km main, 690 of 9,564 km distributaries, March 2022) | **open**: the landing page https://cag.gov.in/en/audit-report/details/119583 is reachable and cited, but the two completion rows rest on the user's transcription of the report and should be re-checked when the PDF is back |
-| https://cwc.gov.in/sites/default/files/nrld06042019.pdf | 22 Oct, build machine | HTTP 401 (39-byte body) | Central Water Commission, National Register of Large Dams 2019: official dam heights, years and capacities for Telangana | **worked around**: Wikipedia infoboxes and Wikidata for dam heights and years; the CWC's Parliament reply (`reply_70.pdf`) and RTI reply (`reply-rti-shri-srinivas-rao-cwcnd-00108-2.pdf`) on the same host did download |
+| https://cag.gov.in/uploads/download_audit_report/2024/08_Chapter-V_Execution-of-Kaleshwaram-Project-065cdab5633b085.36569039.pdf | 24 Oct, fetch service | HTTP 404 Not Found | CAG Performance Audit of Kaleshwaram, Report 1 of 2024, Chapter V: completed canal lengths (897 of 1,566 km main, 690 of 9,564 km distributaries, March 2022) | **resolved** 19 Dec 2026: the PDF downloads again and both rows match paragraph 5.5.2 |
+| https://cwc.gov.in/sites/default/files/nrld06042019.pdf | 22 Oct, build machine | HTTP 401 (39-byte body) | Central Water Commission, National Register of Large Dams 2019: official dam heights, years and capacities for Telangana | **resolved** 19 Dec 2026: downloaded; Telangana table in `cwc_nrld_2019_telangana.csv` |
 | https://cwc.gov.in/sites/default/files/nrld-2023.pdf | 22 Oct, build machine | HTTP 401 (39-byte body) | National Register of Large Dams 2023 | **worked around** as above |
 | https://web.archive.org/web/20160920223122/http://www.cwc.nic.in/main/downloads/new%20nrld.pdf | 24 Oct, fetch service | "unable to fetch from web.archive.org" | Archived 2016 register | **open** |
 
@@ -121,7 +142,6 @@ completed; bounding-box queries did, after retries.
   May 2014 versus recent-year comparison (department site unreachable): the
   map uses the India-WRIS well readings mirrored by the India Data Portal,
   which stop in 2019 for the state network and 2023 for CGWB wells.
-- The CAG's canal-completion rows re-checked against the chapter PDF (404):
-  they are marked as user-transcribed.
-- Official dam heights and years from the CWC National Register of Large
-  Dams (401): Wikipedia and Wikidata stand in.
+- (Resolved 19 Dec 2026: the CAG canal rows are verified against the chapter
+  PDF, and the CWC dam register is fetched. The map still shows the Wikipedia
+  dam heights; see `DATA_SOURCES.md` 6l for where the two disagree.)
