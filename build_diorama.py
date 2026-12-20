@@ -39,7 +39,7 @@ from rasterio.warp import Resampling, reproject
 from scipy.ndimage import gaussian_filter
 from pyproj import Transformer
 from shapely import from_wkb, segmentize
-from shapely.geometry import LineString, MultiLineString, Point, mapping
+from shapely.geometry import LineString, MultiLineString, Point, Polygon, mapping
 from shapely.ops import nearest_points, unary_union
 
 from prepare_data import TARGET_CRS
@@ -584,6 +584,18 @@ def downstream_right(line: LineString, water: gpd.GeoDataFrame, river_line, at: 
     return line, "unknown"
 
 
+def crest_angle(crest: LineString) -> float:
+    """The crest's direction. Many OSM barrages are mapped as a closed outline of the structure, whose first and last
+    points coincide: then the direction is the long side of the outline's minimum rotated rectangle."""
+    (x0, y0), (x1, y1) = crest.coords[0][:2], crest.coords[-1][:2]
+    if math.hypot(x1 - x0, y1 - y0) > 0.25 * crest.length:
+        return math.atan2(y1 - y0, x1 - x0)
+    box = list(crest.minimum_rotated_rectangle.exterior.coords)
+    sides = [(box[i], box[i + 1]) for i in range(2)]
+    (ax, ay), (bx, by) = max(sides, key=lambda s: math.dist(*s))
+    return math.atan2(by - ay, bx - ax)
+
+
 def build_barrages(dams: gpd.GeoDataFrame, crests: gpd.GeoDataFrame, flow: gpd.GeoDataFrame, water: gpd.GeoDataFrame) -> list[dict]:
     """Each barrage as its gated length centred where it crosses the river, from the OSM crest line when there is one."""
     barrages = []
@@ -598,8 +610,9 @@ def build_barrages(dams: gpd.GeoDataFrame, crests: gpd.GeoDataFrame, flow: gpd.G
             crest = max(line_parts(crest), key=lambda g: g.length)
             hit = crest.intersection(river_line) if river_line is not None else None
             centre = hit.centroid if hit is not None and not hit.is_empty else crest.interpolate(0.5, normalized=True)
-            (x0, y0), (x1, y1) = crest.coords[0], crest.coords[-1]
-            angle = math.atan2(y1 - y0, x1 - x0)
+            if crest.is_ring:   # an outline of the structure itself: centre on it, not on the coarse HydroRIVERS line
+                centre = Polygon(crest.coords).centroid
+            angle = crest_angle(crest)
             # an OSM crest often runs on along the flank bunds, so a known gate count beats its length
             length = spec.get("length") or (spec["gates"] * BAY_PITCH_M if "gates" in spec else crest.length)
         else:
