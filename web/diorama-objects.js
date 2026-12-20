@@ -251,9 +251,11 @@ export function buildObjects(ctx) {
     mesh.castShadow = true;
     mesh.userData.info = info;
     pickables.add(mesh);
-    // Upstream is the side with the higher ground a few hundred metres out: the DEM records the reservoir's surface
-    // there, above the river bed below the dam. +1: the left-hand normal (nx, nz) points upstream.
+    // The build turns each dam axis so that downstream lies on the bays' +z side (d.side says from what evidence), so
+    // the stone face goes on the other side. Without evidence, upstream is the side with the higher ground a few
+    // hundred metres out (the DEM records the reservoir's surface there). +1: the normal (nx, nz) points upstream.
     const upstreamSign = flanks.map((pts) => {
+      if (d.side && d.side !== 'unknown') return -1;
       let sum = 0;
       pts.forEach(([x, z], i) => {
         const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];

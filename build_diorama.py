@@ -83,6 +83,8 @@ BARRAGE_SPECS = {
 }
 BARRAGE_DEFAULT_M = 800.0
 RIVER_SEARCH_M = 3000.0
+POOL_SIDE_M = 2000.0     # how far either side of a crest to look for its reservoir
+POOL_CLEAR = 1.5         # one side needs this many times the other's water to count as the reservoir side
 BORDER_WORKS_M = 3000.0      # a dam or barrage on a border river belongs to the district beside it
 
 # Dams: length, height, type and gate count from the infoboxes in the committed Wikipedia snapshot. A dam is drawn as a
@@ -329,7 +331,32 @@ def pump_heading(point: Point, links: gpd.GeoDataFrame) -> float:
     return line_heading(links.geometry[distances.idxmin()], point) if len(links) else 0.0
 
 
-def build_barrages(dams: gpd.GeoDataFrame, crests: gpd.GeoDataFrame, flow: gpd.GeoDataFrame) -> list[dict]:
+def downstream_right(line: LineString, water: gpd.GeoDataFrame, river_line, at: float | None = None) -> tuple[LineString, str]:
+    """The crest line turned so that, walking from its start to its end, downstream is on the right. The page draws
+    gates pouring and the earth dam's grassed face on that side, the stone-pitched face on the left.
+    Evidence, in order: the side holding more reservoir water within 2 km, else the main river's direction. Both are
+    judged on the 2 km of crest around `at` (the spillway), since a long or ring-shaped OSM crest has water all round."""
+    from shapely.ops import substring
+    at = line.length / 2 if at is None else at
+    piece = substring(line, max(0.0, at - POOL_SIDE_M / 2), min(line.length, at + POOL_SIDE_M / 2))
+    left = piece.buffer(POOL_SIDE_M, single_sided=True)
+    right = piece.buffer(-POOL_SIDE_M, single_sided=True)
+    near = water[water.intersects(left.union(right))]
+    wet_left = sum(g.intersection(left).area for g in near.geometry)
+    wet_right = sum(g.intersection(right).area for g in near.geometry)
+    if max(wet_left, wet_right) > 1e4 and max(wet_left, wet_right) >= POOL_CLEAR * min(wet_left, wet_right):
+        return (line if wet_left > wet_right else LineString(line.coords[::-1])), "reservoir"
+    if river_line is not None:
+        river = min(line_parts(river_line), key=lambda g: g.distance(line))
+        d = river.project(piece.centroid)
+        a, b = river.interpolate(max(0.0, d - 300)), river.interpolate(min(river.length, d + 300))
+        (x0, y0), (x1, y1) = piece.coords[0], piece.coords[-1]
+        flow_dot_right = (b.x - a.x) * (y1 - y0) - (b.y - a.y) * (x1 - x0)   # flow · right-hand normal (dy, -dx)
+        return (line if flow_dot_right > 0 else LineString(line.coords[::-1])), "river"
+    return line, "unknown"
+
+
+def build_barrages(dams: gpd.GeoDataFrame, crests: gpd.GeoDataFrame, flow: gpd.GeoDataFrame, water: gpd.GeoDataFrame) -> list[dict]:
     """Each barrage as its gated length centred where it crosses the river, from the OSM crest line when there is one."""
     barrages = []
     big = flow[flow["q"] >= 20]
@@ -362,9 +389,12 @@ def build_barrages(dams: gpd.GeoDataFrame, crests: gpd.GeoDataFrame, flow: gpd.G
         if "gates" not in spec and dam["status"] == "proposed":
             gates = 0   # a proposal without a published design is drawn as a plain outline, not invented bays
         dx, dy = math.cos(angle) * length / 2, math.sin(angle) * length / 2
+        segment, side_from = downstream_right(LineString([(centre.x - dx, centre.y - dy), (centre.x + dx, centre.y + dy)]),
+                                              water, river_line)
+        print(f"  barrage {dam['name']}: downstream side from the {side_from}")
         barrages.append({"n": dam["name"], "st": text(dam["status"]), "s": text(dam["scheme"]), "gates": int(gates),
-                         "est": "gates" not in spec, "len": round(length), "osm": bool(len(lines)),
-                         "segment": LineString([(centre.x - dx, centre.y - dy), (centre.x + dx, centre.y + dy)])})
+                         "est": "gates" not in spec, "len": round(length), "osm": bool(len(lines)), "side": side_from,
+                         "segment": segment})
     return barrages
 
 
@@ -440,6 +470,10 @@ def build_dams(dams: gpd.GeoDataFrame, crests: gpd.GeoDataFrame, flow: gpd.GeoDa
             dx, dy = math.cos(angle) * length / 2, math.sin(angle) * length / 2
             axis = LineString([(centre.x - dx, centre.y - dy), (centre.x + dx, centre.y + dy)])
             centre_at = axis.length / 2
+        turned, side_from = downstream_right(axis, water, river_line, at=centre_at)
+        if turned is not axis:
+            axis, centre_at = turned, axis.length - centre_at
+        print(f"  dam {dam['name']}: downstream side from the {side_from}")
         gates_known = spec["gates"] is not None
         gates = spec["gates"] if gates_known else (max(4, min(40, round(SPILL_SHARE * axis.length / SPILL_BAY_M)))
                                                    if river_line is not None else 0)
@@ -449,6 +483,7 @@ def build_dams(dams: gpd.GeoDataFrame, crests: gpd.GeoDataFrame, flow: gpd.GeoDa
         out.append({"n": dam["name"], "st": text(dam["status"]), "masonry": spec["masonry"], "h": round(height, 1) if height else None,
                     "gates": int(gates), "gates_est": not gates_known, "len": round(axis.length),
                     "len_src": "infobox" if spec["length"] and not len(lines) else "OSM crest line" if len(lines) else "assumed",
+                    "side": side_from,
                     "spill": gated if spill > 0 else None, "flanks": [g for g in (before, after) if g is not None and g.length > 5]})
     return out
 
@@ -532,7 +567,7 @@ def load_layers(districts: gpd.GeoDataFrame) -> dict:
     pumps["heading"] = [pump_heading(p, links) for p in pumps.geometry]
     crests = read_layer("dam_lines.geojson")
     trees, built = load_cover()
-    return {"water": water, "tank_points": tank_points, "flow": flow, "barrages": build_barrages(dams, crests, flow),
+    return {"water": water, "tank_points": tank_points, "flow": flow, "barrages": build_barrages(dams, crests, flow, water),
             "dams3d": build_dams(dams, crests, flow, water),
             "trees": trees, "built": built, "canals": canals, "conduits": read_layer("conduits.geojson"),
             "links": links, "dams": dams,
