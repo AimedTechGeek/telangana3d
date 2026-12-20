@@ -1,5 +1,5 @@
 :root {
-  --bg: #e9eef3;
+  --bg: #eef1ec;
   --panel: rgba(252, 252, 251, 0.9);
   --ink: #14213d;
   --ink-2: #52514e;
@@ -92,3 +92,4 @@ h1 { margin: 6px 0 0; font: 600 64px/1 var(--serif); letter-spacing: -0.02em; co
   .districts { left: 8px; right: 8px; width: auto; }
   .foot span:first-child { display: none; }
 }
+.lbl.water { font-style: italic; font-weight: 500; color: #2f6690; background: none; border: 0; box-shadow: none; text-shadow: 0 0 3px #fff, 0 0 3px #fff; }

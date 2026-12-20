@@ -3,7 +3,7 @@
 // (web/data/diorama/); one scene unit is one kilometre, x east, z south, y up.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { loadModels, buildObjects } from './diorama-objects.js';
+import { loadModels, buildObjects, FX } from './diorama-objects.js';
 
 const DATA = 'data/diorama/';
 const STATE_SLUG = 'telangana';
@@ -15,10 +15,18 @@ const GRADIENT_WINDOW_M = 1500;
 const GRADIENT_STOPS = [[0, '#2e7d32'], [0.15, '#2a6fd6'], [0.4, '#d9534f'], [1, '#222831']];   // % slope; Telangana's rivers fall well under 1 %
 const ELEV_STOPS = [[0, '#d7e3c4'], [0.3, '#eef0de'], [0.6, '#f3ead7'], [0.85, '#e4d2b3'], [1, '#cdb48f']];
 const COLOURS = {
-  river: '#1f6fc4', water: '#5aa6e0', canal: '#c2410c', main: '#9a3412', tunnel: '#7c2d12', building: '#f59e0b',
+  river: '#2474c6', water: '#6aaee0', lake: '#5ea6dc', lakeEdge: '#3c76a6', sky: '#dcebf7', canal: '#c2410c', main: '#9a3412', tunnel: '#7c2d12', building: '#f59e0b',
   pipe: '#d4895a', border: '#41506b', hot: '#b9742b', wallTop: '#a3ad86', wallBottom: '#7a6650',
   link: { operational: '#0f766e', 'in progress': '#f59e0b', planned: '#a855f7' },
 };
+// Block sides as rock strata (light topsoil, then darker bands downwards), after the layered island sides of the
+// skichart dioramas; the bands are level across the whole block, so they read as geology rather than as shading.
+const STRATA = ['#a9bd98', '#a4a18b', '#9e9081', '#8f8a7c', '#858478', '#777e7a', '#6a7977', '#647574'];
+const STRATA_BELOW = 3;                // rock bands between the floor and the region's lowest ground
+// Flow: streaks move along each line in the direction the water goes. Speed is a pace on screen (periods per second),
+// so it reads the same at every zoom; rivers go faster with more average flow (HydroRIVERS), lifts pulse uphill.
+const FLOW_PERIODS = 18;               // streaks across the block's width at the opening view
+const REDUCED_MOTION = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const DEBUG = new URLSearchParams(location.search).has('debug');
 
 const $ = (id) => document.getElementById(id);
@@ -27,8 +35,9 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false;      // redrawn only when the view or the scene changes (fitShadow)
 const scene = new THREE.Scene();
-scene.background = new THREE.Color('#e9eef3');
+scene.background = new THREE.Color('#eef1ec');
 const camera = new THREE.PerspectiveCamera(35, 1, 0.05, 5000);
 const controls = new OrbitControls(camera, canvas);
 controls.enableDamping = true;
@@ -36,16 +45,16 @@ controls.maxPolarAngle = Math.PI * 0.47;
 controls.screenSpacePanning = false;
 controls.autoRotateSpeed = 0.6;
 
-scene.add(new THREE.HemisphereLight('#ffffff', '#b9ab95', 1.6));
-const sun = new THREE.DirectionalLight('#fff6e8', 2.4);
+scene.add(new THREE.HemisphereLight('#f7faff', '#9cb7c2', 1.55));
+const sun = new THREE.DirectionalLight('#fff3e3', 2.5);
+const SUN_DIR = new THREE.Vector3(-1, 1.25, -0.55).normalize();   // from the north-west, as on printed relief maps
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
-sun.shadow.bias = -0.0004;
-sun.shadow.normalBias = 0.02;
+sun.shadow.bias = -0.0003;
 scene.add(sun, sun.target);
 
 let manifest = null, region = null, grid = null, vectors = null, root = null, topology = null, objects = null, buildings = null;
-let exag = 10, mode = 'works', hotDistrict = null, hotMesh = null, labels = [];
+let exag = 10, mode = 'works', hotDistrict = null, hotMesh = null, labels = [], flowOn = !REDUCED_MOTION;
 const labelBox = $('labels');
 
 // ---------- helpers ----------
@@ -115,16 +124,29 @@ function buildTerrain(waterTexture) {
   const topMesh = new THREE.Mesh(top, terrainMaterial(waterTexture));
   topMesh.receiveShadow = topMesh.castShadow = true;
 
-  // Walls: every triangle edge used once is on the boundary; drop it to the floor.
+  // Walls: every triangle edge used once is on the boundary; drop it to the floor in level rock bands under a
+  // topsoil band that follows the surface.
   const base = -Math.max(W, H) * BASE_SHARE;
   const wall = [], wallColour = [];
-  const cTop = new THREE.Color(COLOURS.wallTop), cBottom = new THREE.Color(COLOURS.wallBottom);
+  const band = -base / STRATA_BELOW, soil = band * 0.3;
+  const strata = STRATA.map((c) => new THREE.Color(c));
+  const quadBand = (ux, uz, uLo, uHi, vx, vz, vLo, vHi, c) => {
+    if (uHi - uLo <= 1e-6 && vHi - vLo <= 1e-6) return;
+    wall.push(ux, uHi, uz, ux, uLo, uz, vx, vHi, vz, vx, vHi, vz, ux, uLo, uz, vx, vLo, vz);
+    for (let k = 0; k < 6; k++) wallColour.push(c.r, c.g, c.b);
+  };
   for (let e = 0; e < boundary.length; e += 2) {
     const u = boundary[e], v = boundary[e + 1];
     const ux = pos[u * 3], uy = pos[u * 3 + 1], uz = pos[u * 3 + 2];
     const vx = pos[v * 3], vy = pos[v * 3 + 1], vz = pos[v * 3 + 2];
-    wall.push(ux, uy, uz, ux, base, uz, vx, vy, vz, vx, vy, vz, ux, base, uz, vx, base, vz);
-    for (const c of [cTop, cBottom, cTop, cTop, cBottom, cBottom]) wallColour.push(c.r, c.g, c.b);
+    const uRock = uy - soil, vRock = vy - soil;
+    for (let k = 0, lo = base; lo < Math.max(uRock, vRock); k++, lo += band) {
+      const hi = lo + band, clamp = (y, top) => Math.min(Math.max(y, Math.min(lo, top)), top);
+      // deepest band darkest: count bands from the top of the column of rock below the lowest ground
+      const c = strata[Math.max(1, Math.min(strata.length - 1, STRATA_BELOW - k + 2))];
+      quadBand(ux, uz, clamp(lo, uRock), clamp(hi, uRock), vx, vz, clamp(lo, vRock), clamp(hi, vRock), c);
+    }
+    quadBand(ux, uz, uRock, uy, vx, vz, vRock, vy, strata[0]);
   }
   return finishTerrain(topMesh, wall, wallColour, base, W, H);
 }
@@ -187,7 +209,7 @@ function terrainMaterial(waterTexture) {
     shader.uniforms.uRelief = { value: relief };
     shader.uniforms.uStep = { value: contourStep(relief) };
     shader.uniforms.uWater = { value: waterTexture };
-    shader.uniforms.uWaterColour = { value: new THREE.Color(COLOURS.water) };
+    shader.uniforms.uWaterColour = { value: new THREE.Color(COLOURS.lake) };
     shader.uniforms.uStops = { value: stops };
     shader.uniforms.uStopT = { value: ELEV_STOPS.map(([t]) => t) };
     shader.vertexShader = shader.vertexShader
@@ -231,8 +253,9 @@ function smoothedSlopes(pts) {
   });
 }
 
-function ribbonGeometry(lines, widthOf, colourOf, { dash = () => false, slopes = false } = {}) {
-  const pos = [], col = [], side = [];
+function ribbonGeometry(lines, widthOf, colourOf, { dash = () => false, slopes = false, flow = () => 0 } = {}) {
+  const pos = [], col = [], side = [], flw = [];
+  let lineNo = 0;
   const lift = LINE_LIFT_M * exag / 1000;
   for (const line of lines) {
     const raw = line.p, pts = [];
@@ -244,8 +267,10 @@ function ribbonGeometry(lines, widthOf, colourOf, { dash = () => false, slopes =
     const w = widthOf(line) / 2, isDash = dash(line);
     const base = new THREE.Color(colourOf(line));
     const slope = slopes ? smoothedSlopes(pts) : null;
-    let prev = null;
+    const rate = flow(line), phase = (0.33 + lineNo++ * 0.618034) % 1;   // golden-ratio offsets keep lines out of step
+    let prev = null, along = 0;
     for (let i = 0; i < pts.length; i++) {
+      if (i) along += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
       const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
       let tx = b[0] - a[0], tz = b[1] - a[1];
       const len = Math.hypot(tx, tz) || 1;
@@ -257,10 +282,12 @@ function ribbonGeometry(lines, widthOf, colourOf, { dash = () => false, slopes =
       const c = slope ? rampColour(GRADIENT_STOPS, slope[i]) : base;
       // Each vertex sits on the centre line at its edge's height; `side` holds the offset to the edge, which the
       // shader shrinks close up so a line does not turn into a band hundreds of metres wide.
-      const cur = { l: [x, Math.max(ly, cy), z], r: [x, Math.max(ry, cy), z], ls: [lx - x, 0, lz - z], rs: [rx - x, 0, rz - z], c };
+      const cur = { l: [x, Math.max(ly, cy), z], r: [x, Math.max(ry, cy), z], ls: [lx - x, 0, lz - z], rs: [rx - x, 0, rz - z], c,
+                    f: [along, rate, phase] };
       if (prev && !(isDash && i % 2 === 0)) {
         pos.push(...prev.l, ...cur.l, ...prev.r, ...prev.r, ...cur.l, ...cur.r);
         side.push(...prev.ls, ...cur.ls, ...prev.rs, ...prev.rs, ...cur.ls, ...cur.rs);
+        flw.push(...prev.f, ...cur.f, ...prev.f, ...prev.f, ...cur.f, ...cur.f);
         for (const cc of [prev.c, cur.c, prev.c, prev.c, cur.c, cur.c]) col.push(cc.r, cc.g, cc.b);
       }
       prev = cur;
@@ -270,6 +297,7 @@ function ribbonGeometry(lines, widthOf, colourOf, { dash = () => false, slopes =
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
   g.setAttribute('side', new THREE.Float32BufferAttribute(side, 3));
+  g.setAttribute('flow', new THREE.Float32BufferAttribute(flw, 3));
   return g;
 }
 
@@ -277,12 +305,24 @@ function ribbonMesh(geometry, order, opacity = 1) {
   const mat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: opacity < 1, opacity,
                                             polygonOffset: true, polygonOffsetFactor: -2 - order, polygonOffsetUnits: -4 - order });
   const fullWidthAt = Math.max(region.nx, region.ny) * region.cell / 1000 * 0.6;   // camera distance where lines get their full width
+  const period = fullWidthAt / 0.6 / FLOW_PERIODS;                                     // km between streaks at that distance
   mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uTime = FX.uTime;
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec3 side;')
+      .replace('#include <common>', '#include <common>\nattribute vec3 side;\nattribute vec3 flow;\nvarying vec3 vFlow;')
       .replace('#include <begin_vertex>', `#include <begin_vertex>
         vec3 centreWorld = (modelMatrix * vec4(position, 1.0)).xyz;
-        transformed += side * clamp(distance(cameraPosition, centreWorld) / ${fullWidthAt.toFixed(3)}, 0.015, 1.0);`);
+        float near = clamp(distance(cameraPosition, centreWorld) / ${fullWidthAt.toFixed(3)}, 0.015, 1.0);
+        transformed += side * near;
+        vFlow = vec3(flow.x / (${period.toFixed(4)} * near), flow.y, flow.z);`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vFlow;\nuniform float uTime;')
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        if (vFlow.y > 0.0) {
+          float f = fract(vFlow.x - uTime * vFlow.y + vFlow.z);
+          float head = smoothstep(0.5, 0.96, f) * (1.0 - smoothstep(0.96, 1.0, f));
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.97, 0.99, 1.0), head * 0.72);
+        }`);
   };
   mat.customProgramCacheKey = () => `ribbon-${fullWidthAt.toFixed(3)}`;
   const mesh = new THREE.Mesh(geometry, mat);
@@ -297,18 +337,77 @@ function buildLines() {
   const unit = kmWide / (region.kind === 'state' ? 360 : 330);
   const slopes = mode === 'gradient';
   const riverWidth = (r) => unit * Math.min(3, Math.max(0.5, 0.35 + 0.42 * Math.log10(Math.max(1, r.q))));
-  group.add(ribbonMesh(ribbonGeometry(vectors.rivers, riverWidth, () => COLOURS.river, { slopes }), 1));
+  const riverPace = (r) => 0.25 + 0.22 * Math.log10(Math.max(1, r.q));      // 0.25 to ~0.9 streaks a second
+  group.add(ribbonMesh(ribbonGeometry(vectors.rivers, riverWidth, () => COLOURS.river, { slopes, flow: riverPace }), 1));
   const canalColour = (c) => (c.c ? COLOURS.building : c.k === 'tunnel' ? COLOURS.tunnel : c.k === 'main' ? COLOURS.main : COLOURS.canal);
   group.add(ribbonMesh(ribbonGeometry(vectors.canals, (c) => unit * (c.k === 'main' ? 0.9 : 0.55), canalColour,
-                                      { dash: (c) => c.k === 'tunnel', slopes }), 2));
+                                      { dash: (c) => c.k === 'tunnel', slopes, flow: (c) => (c.c ? 0 : 0.45) }), 2));
   group.add(ribbonMesh(ribbonGeometry(vectors.conduits, () => unit * 0.4, (c) => (c.c ? COLOURS.building : c.k === 'tunnel' ? COLOURS.tunnel : COLOURS.pipe),
                                       { dash: (c) => c.k === 'tunnel' }), 3));
   group.add(ribbonMesh(ribbonGeometry(vectors.links, () => unit * 1.3, (l) => COLOURS.link[l.st] ?? COLOURS.link.planned,
-                                      { dash: (l) => l.st !== 'operational' }), 4, 0.9));
+                                      { dash: (l) => l.st !== 'operational', flow: (l) => (l.st === 'operational' ? 0.7 : 0) }), 4, 0.9));
   if (vectors.districts) {
     const rings = vectors.districts.flatMap((d) => d.rings.map((p) => ({ p })));
     group.add(ribbonMesh(ribbonGeometry(rings, () => unit * 0.35, () => COLOURS.border), 5, 0.55));
   }
+  return group;
+}
+
+// ---------- lakes: the larger tanks and reservoirs as flat, rippling water at their surveyed level ----------
+function buildLakes() {
+  const group = new THREE.Group();
+  const lakes = vectors.lakes ?? [];
+  if (!lakes.length) return group;
+  const pos = [], idx = [];
+  const lift = 0.6 * exag / 1000;
+  for (const lake of lakes) {
+    const ring = (p) => { const v = []; for (let i = 0; i < p.length; i += 2) v.push(new THREE.Vector2(p[i] / 1000, p[i + 1] / 1000)); return v; };
+    const outer = ring(lake.rings[0]);
+    if (outer.length < 4) continue;
+    const holes = lake.rings.slice(1).map(ring).filter((h) => h.length >= 4);
+    const tris = THREE.ShapeUtils.triangulateShape(outer, holes);
+    const all = [outer, ...holes].flat(), y = yOf(lake.lvl) + lift, start = pos.length / 3;
+    for (const p of all) pos.push(p.x, y, p.y);
+    for (const t of tris) idx.push(start + t[0], start + t[2], start + t[1]);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(pos.map((_, i) => (i % 3 === 1 ? 1 : 0)), 3));
+  g.setIndex(idx);
+  const mat = new THREE.MeshStandardMaterial({ color: COLOURS.lake, roughness: 0.2, metalness: 0, side: THREE.DoubleSide,
+                                               polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+  const kmWide = Math.max(region.nx, region.ny) * region.cell / 1000;
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uTime = FX.uTime;
+    shader.uniforms.uSky = { value: new THREE.Color(COLOURS.sky) };
+    shader.uniforms.uOrbit = ORBIT;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWorld;')
+      .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWorld;\nuniform float uTime;\nuniform vec3 uSky;\nuniform float uOrbit;')
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+        // ripples a few hundred metres long close up, wider out; they fade where they would alias
+        // wavelength tied to the orbit distance (not the per-pixel distance), so the pattern keeps one scale across
+        // the lake; the slope fades where a wave gets smaller than a few pixels
+        float wave = max(0.03, uOrbit * 0.035);
+        vec2 p = vWorld.xz / wave;
+        float px = length(fwidth(p));
+        vec2 g = vec2(cos(p.x * 1.7 + uTime * 1.1) + 0.6 * cos((p.x + p.y) * 2.3 - uTime * 1.5),
+                      sin(p.y * 1.9 - uTime * 0.9) + 0.5 * sin((p.x - p.y) * 2.9 + uTime * 1.3));
+        g *= 1.0 - smoothstep(0.25, 0.8, px);
+        normal = normalize(normal + (viewMatrix * vec4(g.x * 0.05, 0.0, g.y * 0.05, 0.0)).xyz);`)
+      .replace('#include <opaque_fragment>', `float fres = pow(1.0 - clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0), 3.0);
+        outgoingLight = mix(outgoingLight, uSky, fres * 0.55);
+        #include <opaque_fragment>`);
+  };
+  mat.customProgramCacheKey = () => 'lake';
+  const mesh = new THREE.Mesh(g, mat);
+  mesh.receiveShadow = true;
+  mesh.renderOrder = 0.5;
+  group.add(mesh);
+  const unit = kmWide / (region.kind === 'state' ? 360 : 330);
+  group.add(ribbonMesh(ribbonGeometry(lakes.map((l) => ({ p: l.rings[0] })), () => unit * 0.3, () => COLOURS.lakeEdge), 1, 0.7));
   return group;
 }
 
@@ -342,6 +441,13 @@ function buildLabels() {
     for (const d of vectors.dams) add(d.n, d.x / 1000, d.y / 1000, 'work');
     for (const b of vectors.barrages) add(b.n, (b.p[0] + b.p[2]) / 2000, (b.p[1] + b.p[3]) / 2000, 'work');
     for (const p of vectors.pumps) add(p.n, p.x / 1000, p.y / 1000, 'work');
+  }
+  // river names, at the middle of each river's longest piece (after the reference's water labels)
+  const longest = new Map();
+  for (const r of vectors.rivers) if (r.n && (!longest.has(r.n) || r.p.length > longest.get(r.n).p.length)) longest.set(r.n, r);
+  for (const [n, r] of longest) {
+    const k = Math.floor(r.p.length / 4) * 2;
+    if (r.p.length >= 8) add(n, r.p[k] / 1000, r.p[k + 1] / 1000, 'water');
   }
   for (const l of labels) l.y = Number.isFinite(groundM(l.x, l.z)) ? groundM(l.x, l.z) : region.min;
 }
@@ -455,21 +561,42 @@ function frameCamera() {
   camera.position.set(controls.target.x - size * 0.05, size * 0.86, controls.target.z + size * 1.08);
   camera.near = size / 500; camera.far = size * 20; camera.updateProjectionMatrix();
   controls.minDistance = size * 0.004; controls.maxDistance = size * 4;
-  sun.position.set(W / 2 - size, size * 1.2, H / 2 - size * 0.6);
-  sun.target.position.set(W / 2, 0, H / 2);
-  Object.assign(sun.shadow.camera, { left: -size * 0.9, right: size * 0.9, top: size * 0.9, bottom: -size * 0.9, near: size * 0.1, far: size * 4 });
-  sun.shadow.camera.updateProjectionMatrix();
   controls.update();
+  fitShadow(true);
 }
 
+// The sun's shadow box follows the view (after the reference): it covers what is around the orbit target, a little
+// more than the camera distance, so close up the 2048-pixel map is spent on the dam in front of you, not the state.
+let shadowFit = null;
+const ORBIT = { value: 1 };   // camera distance to the orbit target, km (lake ripple scale)
+function fitShadow(force = false) {
+  if (!region) return;
+  const size = Math.max(region.nx, region.ny) * region.cell / 1000;
+  const half = Math.min(size * 0.75, Math.max(size * 0.01, camera.position.distanceTo(controls.target) * 0.8));
+  const t = controls.target;
+  if (!force && shadowFit && Math.abs(half / shadowFit.half - 1) < 0.08 && Math.hypot(t.x - shadowFit.x, t.z - shadowFit.z) < half * 0.1) return;
+  shadowFit = { half, x: t.x, z: t.z };
+  sun.target.position.set(t.x, 0, t.z);
+  sun.position.copy(sun.target.position).addScaledVector(SUN_DIR, size * 1.5);
+  Object.assign(sun.shadow.camera, { left: -half, right: half, top: half, bottom: -half, near: size * 0.2, far: size * 3 });
+  sun.shadow.camera.updateProjectionMatrix();
+  sun.shadow.normalBias = half * 0.0015;
+  renderer.shadowMap.needsUpdate = true;
+}
+
+// The old scene is disposed after the new one has been drawn once: until then its materials keep their compiled
+// shader programs alive, and the new materials (same cache keys) reuse them instead of compiling again.
+let retired = [];
+function disposeRetired() {
+  for (const old of retired) old.traverse((o) => { o.geometry?.dispose(); if (o.material) [].concat(o.material).forEach((m) => m.dispose()); });
+  retired = [];
+}
 function rebuild(keepCamera = false) {
-  if (root) {
-    scene.remove(root);
-    root.traverse((o) => { o.geometry?.dispose(); if (o.material) [].concat(o.material).forEach((m) => m.dispose()); });
-  }
+  if (root) { scene.remove(root); retired.push(root); }
   hotDistrict = null; hotMesh = null;
   root = new THREE.Group();
   root.add(...buildTerrain(waterTexture));
+  root.add(buildLakes());
   root.add(buildLines());
   const works = buildWorks();
   root.add(works);
@@ -482,6 +609,7 @@ function rebuild(keepCamera = false) {
   buildLabels();
   if (!keepCamera) frameCamera();
   objects.update(camera.position.distanceTo(controls.target));
+  fitShadow(true);
 }
 
 let waterTexture = null, loadToken = 0;
@@ -554,6 +682,9 @@ $('zoom-in').addEventListener('click', () => dolly(0.8));
 $('zoom-out').addEventListener('click', () => dolly(1.25));
 $('reset').addEventListener('click', frameCamera);
 $('spin').addEventListener('click', () => { controls.autoRotate = !controls.autoRotate; $('spin').classList.toggle('on', controls.autoRotate); });
+const setFlow = (on) => { flowOn = on; $('flow').classList.toggle('on', on); $('flow').setAttribute('aria-pressed', String(on)); };
+$('flow').addEventListener('click', () => setFlow(!flowOn));
+setFlow(flowOn);
 
 const slugFromHash = () => new URLSearchParams(location.hash.slice(1)).get('d') ?? STATE_SLUG;
 addEventListener('hashchange', () => loadRegion(slugFromHash()));
@@ -566,11 +697,16 @@ function resize() {
 }
 addEventListener('resize', resize);
 
+const clock = new THREE.Clock();
 function frame() {
   requestAnimationFrame(frame);
+  const dt = Math.min(clock.getDelta(), 0.1);
+  if (flowOn) FX.uTime.value += dt;
+  ORBIT.value = camera.position.distanceTo(controls.target);
   controls.update();
-  if (root) { handleMove(); placeLabels(); objects.update(camera.position.distanceTo(controls.target)); }
+  if (root) { handleMove(); placeLabels(); fitShadow(objects.update(camera.position.distanceTo(controls.target))); }
   renderer.render(scene, camera);
+  if (retired.length) disposeRetired();
 }
 
 manifest = await fetch(`${DATA}manifest.json`).then((r) => {

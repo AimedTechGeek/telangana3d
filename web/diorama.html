@@ -55,8 +55,8 @@
       <button data-mode="gradient">Gradient</button>
     </div>
     <div id="legend-works">
-      <p class="key"><i style="background:#1f6fc4"></i>River (width = average flow)</p>
-      <p class="key"><i style="background:#5aa6e0"></i>Tank or reservoir</p>
+      <p class="key"><i style="background:#2474c6"></i>River (width = average flow)</p>
+      <p class="key"><i style="background:#5ea6dc"></i>Tank or reservoir</p>
       <p class="key"><i style="background:#9a3412"></i>Main canal</p>
       <p class="key"><i style="background:#c2410c"></i>Canal</p>
       <p class="key"><i class="dash" style="--c:#7c2d12"></i>Tunnel</p>
@@ -66,6 +66,7 @@
       <p class="key"><i class="sq" style="background:#b19a72"></i>Dam embankment</p>
       <p class="key"><i class="sq" style="background:#e7e1d6;border:1px solid #c2410c"></i>Pump house</p>
       <p class="key"><i class="sq" style="background:#4f7a3a"></i>Forest · <i class="sq" style="background:#d8cdb8"></i>village (land cover)</p>
+      <p class="note">Flow (≋): moving streaks show which way water goes, faster on rivers with more average flow (HydroRIVERS); lift links pulse uphill, and water pours through the gates of working barrages and spillways. Illustrative, not live gate or pump status.</p>
     </div>
     <div id="legend-gradient" hidden>
       <div class="ramp"></div>
@@ -86,6 +87,7 @@
     <button id="zoom-out" title="Zoom out">−</button>
     <button id="reset" title="Reset view">⤢</button>
     <button id="spin" title="Turn slowly">⟳</button>
+    <button id="flow" title="Flow: show which way the water goes" aria-pressed="true">≋</button>
   </div>
 
   <div id="loading" class="loading">Loading terrain…</div>

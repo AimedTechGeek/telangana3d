@@ -22,7 +22,64 @@ const DAM_HEIGHT_M = { min: 12, max: 60 };
 const WORK_MAX_SCENE_M = 2000;  // works follow the terrain's exaggeration so crests meet the banks; this only reins in extreme sliders
 const workScale = (heightM, exag) => Math.min(exag, WORK_MAX_SCENE_M / heightM);
 const BUILDING_VERTICAL = 1.5;                       // the city's heights are mostly estimates; a little lift helps them read
-const COLOURS = { earth: '#cdbf96', riprap: '#c4bcae', road: '#a7a297', ghost: '#8b5e3c', house: '#d8cdb8', building: ['#efe9dc', '#d9ccb4', '#bfae92'] };
+const COLOURS = { earth: '#b9c49a', riprap: '#cfcabe', road: '#9a958b', ghost: '#8b5e3c', house: '#d8cdb8', building: ['#efe9dc', '#d9ccb4', '#bfae92'] };
+
+// One clock for everything that moves (ribbon flow, water sheets, foam, lake ripples). The page advances uTime
+// while Flow is on; the motion is illustrative, not a live reading of any gate or pump.
+export const FX = { uTime: { value: 0 } };
+
+// Water pouring through barrage gates and down dam spillways, drawn in the model's own metres so it shares the
+// bays' instance matrices: a sheet from the gate sill down the downstream face, then a foam apron on the river.
+const SHEET_VERT = `varying vec2 vUv;
+  void main() { vUv = uv; gl_Position = projectionMatrix * viewMatrix * modelMatrix * instanceMatrix * vec4(position, 1.0); }`;
+const sheetMaterial = () => new THREE.ShaderMaterial({
+  uniforms: { uTime: FX.uTime }, vertexShader: SHEET_VERT, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2,
+  fragmentShader: `varying vec2 vUv; uniform float uTime;
+    float hash(float n) { return fract(sin(n * 12.9898) * 43758.5453); }
+    void main() {
+      float lane = floor(vUv.x * 16.0);
+      float s = fract(vUv.y * 3.0 - uTime * (1.1 + 0.5 * hash(lane)) + hash(lane + 7.0));
+      float streak = smoothstep(0.0, 0.18, s) * (1.0 - smoothstep(0.18, 0.8, s));
+      vec3 c = mix(vec3(0.38, 0.62, 0.84), vec3(0.94, 0.97, 1.0), clamp(0.25 + 0.6 * streak + 0.35 * vUv.y, 0.0, 1.0));
+      gl_FragColor = vec4(c, 0.9);
+    }`,
+});
+const foamMaterial = () => new THREE.ShaderMaterial({
+  uniforms: { uTime: FX.uTime }, vertexShader: SHEET_VERT, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2,
+  fragmentShader: `varying vec2 vUv; uniform float uTime;
+    float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    float noise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }
+    void main() {
+      vec2 p = vec2(vUv.x * 10.0, vUv.y * 7.0 - uTime * 0.9);
+      float n = 0.6 * noise(p) + 0.4 * noise(p * 2.3 + 3.1);
+      float fade = 1.0 - smoothstep(0.15, 1.0, vUv.y);
+      gl_FragColor = vec4(vec3(0.96, 0.98, 1.0), smoothstep(0.35, 0.75, n) * fade * 0.85);
+    }`,
+});
+// A quad from (x0..x1) at (y0, z0) to (y1, z1), uv.y running with the flow.
+function quad(x0, x1, y0, z0, y1, z1) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute([x0, y0, z0, x1, y0, z0, x0, y1, z1, x1, y1, z1], 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 0, 1, 1, 1], 2));
+  g.setIndex([0, 2, 1, 1, 2, 3]);
+  return g;
+}
+function modelBox(name) {
+  const box = new THREE.Box3();
+  for (const { geometry } of partsOf(name)) { geometry.computeBoundingBox(); box.union(geometry.boundingBox); }
+  return box;
+}
+// Sheet and foam parts for a gated model: the sheet starts at share `sill` of the depth and `top` of the height.
+function waterParts(name, { sill, top }) {
+  const b = modelBox(name), W = b.max.x - b.min.x, D = b.max.z - b.min.z, H = b.max.y - b.min.y;
+  const x0 = b.min.x + W * 0.17, x1 = b.max.x - W * 0.04;
+  return [{ geometry: quad(x0, x1, b.min.y + H * top, b.min.z + D * sill, b.min.y + H * 0.03, b.max.z), material: sheetMaterial() },
+          { geometry: quad(b.min.x, b.max.x, b.min.y + H * 0.035, b.max.z, b.min.y + H * 0.035, b.max.z + D * 1.6), material: foamMaterial() }];
+}
+const WATER_PARTS = { barrage_bay: { sill: 0.45, top: 0.36 }, dam_spillway_bay: { sill: 0.4, top: 0.8 } };
 
 const models = {};
 export async function loadModels() {
@@ -61,7 +118,7 @@ function fallbackParts(name) {
 const partsOf = (name) => models[name] ?? fallbackParts(name);
 
 // One InstancedMesh per model part, all sharing the same instance matrices.
-function instanced(name, count, { shadow = true, opacity = 1 } = {}) {
+function instanced(name, count, { shadow = true, opacity = 1, water = false } = {}) {
   const group = new THREE.Group();
   for (const { geometry, material } of partsOf(name)) {
     const m = opacity < 1 ? Object.assign(material.clone(), { transparent: true, opacity }) : material;
@@ -69,6 +126,14 @@ function instanced(name, count, { shadow = true, opacity = 1 } = {}) {
     mesh.castShadow = shadow;
     mesh.receiveShadow = true;
     group.add(mesh);
+  }
+  if (water && WATER_PARTS[name]) {
+    for (const { geometry, material } of waterParts(name, WATER_PARTS[name])) {
+      const mesh = new THREE.InstancedMesh(geometry, material, count);
+      mesh.renderOrder = 8;
+      mesh.raycast = () => {};     // the water is not something to point at; the bay under it is
+      group.add(mesh);
+    }
   }
   group.userData.setMatrix = (i, matrix) => group.children.forEach((mesh) => mesh.setMatrixAt(i, matrix));
   group.userData.commit = () => group.children.forEach((mesh) => { mesh.instanceMatrix.needsUpdate = true; mesh.computeBoundingSphere(); });
@@ -105,7 +170,7 @@ export function buildObjects(ctx) {
     const y = yOf(bed);
     if (b.gates > 0) {
       const pitch = length / b.gates;
-      const bays = instanced('barrage_bay', b.gates, { opacity: b.st === 'proposed' ? 0.45 : 1 });
+      const bays = instanced('barrage_bay', b.gates, { opacity: b.st === 'proposed' ? 0.45 : 1, water: b.st === 'operational' });
       const ends = instanced('barrage_end', 2);
       bays.userData.info = ends.userData.info = info;
       pickables.add(bays, ends);
@@ -154,7 +219,7 @@ export function buildObjects(ctx) {
       const length = Math.hypot(x1 - x0, z1 - z0), angle = Math.atan2(-(z1 - z0), x1 - x0);
       const pitch = length / d.gates, ux = (x1 - x0) / length, uz = (z1 - z0) / length;
       const sy = heightM / DAM_NOMINAL_M * vs / 1000;
-      const bays = instanced('dam_spillway_bay', d.gates, { opacity });
+      const bays = instanced('dam_spillway_bay', d.gates, { opacity, water: d.st === 'operational' });
       bays.userData.info = info;
       pickables.add(bays);
       scaled.push({ kind: 'dam', update: (boost) => {
@@ -186,12 +251,25 @@ export function buildObjects(ctx) {
     mesh.castShadow = true;
     mesh.userData.info = info;
     pickables.add(mesh);
+    // Upstream is the side with the higher ground a few hundred metres out: the DEM records the reservoir's surface
+    // there, above the river bed below the dam. +1: the left-hand normal (nx, nz) points upstream.
+    const upstreamSign = flanks.map((pts) => {
+      let sum = 0;
+      pts.forEach(([x, z], i) => {
+        const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
+        const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, nx = -(b[1] - a[1]) / len, nz = (b[0] - a[0]) / len;
+        const l = ground(x + nx * 0.4, z + nz * 0.4), r = ground(x - nx * 0.4, z - nz * 0.4);
+        if (Number.isFinite(l) && Number.isFinite(r)) sum += l - r;
+      });
+      return sum >= 0 ? 1 : -1;
+    });
     scaled.push({ kind: 'dam', update: (boost) => {
       const p = [], c = [];
-      for (const pts of flanks) {
+      for (const [f, pts] of flanks.entries()) {
+        const sign = upstreamSign[f];
         const ring = pts.map(([x, z], i) => {
           const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
-          const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, nx = -(b[1] - a[1]) / len, nz = (b[0] - a[0]) / len;
+          const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, nx = -sign * (b[1] - a[1]) / len, nz = sign * (b[0] - a[0]) / len;
           const gy = Math.min(yOf(Number.isFinite(ground(x, z)) ? ground(x, z) : bed), yTop);
           const rise = (yTop - gy) * 1000 / vs;   // real metres of embankment above the ground here
           const top = km(DAM_TOP_M / 2) * boost, base = km(DAM_TOP_M / 2 + DAM_SLOPE * rise) * boost;
@@ -294,6 +372,7 @@ export function buildObjects(ctx) {
 
   let lastBoost = {};
   function update(cameraDistanceKm) {
+    let changed = false;
     for (const s of scaled) {
       const real = { dam: 0.04, across: 0.03, pump: 0.12, tree: TREE_M / 1000, house: HOUSE_M.w / 1000 }[s.kind];
       const boost = Math.min(BOOST_MAX[s.kind], Math.max(BOOST_MIN[s.kind] ?? 1, cameraDistanceKm * BOOST[s.kind] / real));
@@ -301,7 +380,9 @@ export function buildObjects(ctx) {
       if (prev && Math.abs(boost / prev - 1) < 0.08) continue;
       lastBoost[s.kind + scaled.indexOf(s)] = boost;
       s.update(boost);
+      changed = true;
     }
+    return changed;   // the caller redraws the shadow map when something was resized
   }
   return { group, pickables, update };
 }

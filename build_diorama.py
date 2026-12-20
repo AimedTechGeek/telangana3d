@@ -98,9 +98,10 @@ DAM_DEFAULT_M = 1500.0
 
 # Per scale: line simplification and densify step (metres), and which features to keep.
 SCALES = {
-    "state": {"simplify": 400.0, "step": 1000.0, "river_min_q": 30.0, "canal_min_km": 3.0, "water_min_ha": 20.0},
-    "district": {"simplify": 25.0, "step": 150.0, "river_min_q": 2.0, "canal_min_km": 0.0, "water_min_ha": 0.0},
+    "state": {"simplify": 400.0, "step": 1000.0, "river_min_q": 30.0, "canal_min_km": 3.0, "water_min_ha": 20.0, "lake_min_ha": 800.0},
+    "district": {"simplify": 25.0, "step": 150.0, "river_min_q": 2.0, "canal_min_km": 0.0, "water_min_ha": 0.0, "lake_min_ha": 40.0},
 }
+CANAL_FLIP_M = 3.0   # a canal piece whose far end is this much higher than its start was digitised against the flow
 
 
 def slugify(name: str) -> str:
@@ -179,6 +180,46 @@ def line_parts(geom) -> list[LineString]:
     return [g for g in getattr(geom, "geoms", []) if isinstance(g, LineString)]
 
 
+def grid_height(grid: dict, x: float, y: float) -> float | None:
+    """Height of the grid cell under local coordinates (metres east and south of the north-west corner)."""
+    i, j = int(x // grid["cell"]), int(y // grid["cell"])
+    if not (0 <= i < grid["nx"] and 0 <= j < grid["ny"]) or not grid["mask"][j, i]:
+        return None
+    return float(grid["heights"][j, i])
+
+
+def orient_downhill(lines: list[dict], grid: dict) -> int:
+    """Reverse the gravity lines (canals) that climb from start to end, so the diorama's flow runs the right way.
+    OSM draws canals in either direction; HydroRIVERS rivers already run downstream and are left alone."""
+    flipped = 0
+    for line in lines:
+        p = line["p"]
+        start, end = grid_height(grid, p[0], p[1]), grid_height(grid, p[-2], p[-1])
+        if start is not None and end is not None and end > start + CANAL_FLIP_M:
+            line["p"] = [v for k in range(len(p) - 2, -1, -2) for v in (p[k], p[k + 1])]
+            flipped += 1
+    return flipped
+
+
+def lake_surfaces(water: list, grid: dict, scale: dict) -> list[dict]:
+    """The larger tanks and reservoirs as flat water surfaces: outline rings and a level, the median ground height
+    inside the polygon (the DEM records the water surface there). Small tanks stay painted on the ground."""
+    lakes = []
+    for geom in water:
+        for poly in getattr(geom, "geoms", [geom]):
+            if poly.geom_type != "Polygon" or poly.area / 1e4 < scale["lake_min_ha"]:
+                continue
+            poly = poly.simplify(scale["simplify"] / 2)
+            if poly.is_empty or poly.geom_type != "Polygon":
+                continue
+            inside = ~geometry_mask([mapping(poly)], (grid["ny"], grid["nx"]), grid["transform"], all_touched=False) & grid["mask"]
+            if not inside.any():
+                continue
+            lakes.append({"lvl": float(np.median(grid["heights"][inside])), "ha": round(poly.area / 1e4),
+                          "rings": [local_coords(poly.exterior, grid)] + [local_coords(r, grid) for r in poly.interiors]})
+    return lakes
+
+
 def clip_lines(gdf: gpd.GeoDataFrame, region, grid: dict, scale: dict, props) -> list[dict]:
     if gdf.empty:
         return []
@@ -251,6 +292,9 @@ def build_region(slug: str, name: str, kind: str, region, dem, dem_transform, la
         "cities": clip_points(layers["cities"], region, grid,
                               lambda r: {"n": r["name"], "e": r["elev"], "pop": int(r["population"]) if r["population"] else None}),
     }
+    vectors["lakes"] = lake_surfaces(water, grid, scale)
+    flipped = orient_downhill(vectors["canals"], grid)
+    print(f"  {slug}: {len(vectors['lakes'])} lake surfaces, {flipped} of {len(vectors['canals'])} canal pieces reversed to run downhill")
     if kind == "state":
         vectors["districts"] = [
             {"n": d_name, "slug": slugify(d_name),
