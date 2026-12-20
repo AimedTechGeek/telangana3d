@@ -631,6 +631,7 @@ announced, not a forecast.
 - **Processing** (`build_groundwater` in `build_web_data.py`): readings of exactly 0 are dropped, because the state network writes 0 for a missing reading (two thirds of its rows before 2015), as are the two readings above 100 m; stations are assigned to geoBoundaries districts by location; readings dated May are the pre-monsoon season. "Before 2014" is the mean of a well's May readings of 2010–14, "After 2014" the mean of May 2015–23, each needing at least two seasons; change = before − after, so a positive number means the water table rose. 1,605 wells inside the state have at least one window (945 CGWB, 660 state department), 748 have both. The year-by-year state curve averages each well's deviation from its own long-run mean over the 563 wells with ten or more May readings, so the growth of the network (about 500 CGWB wells in 2010, 1,000 from 2014) does not masquerade as a change in level. The export has no statewide May survey in 2020 and 2021, and the state network's readings end in 2019.
 - **Result:** the 748 paired wells stood 11.0 m below ground in May 2010–14 and 12.5 m in May 2015–23, a median change of −0.9 m, with 217 wells rising. The curve shows why: pre-monsoon levels were deepest in May 2016 (14.9 m) and May 2019 (14.6 m), in and after the 2015–18 drought years, and recovered to about 9.0 m in May 2022 and 2023 after the very wet 2020–22 monsoons, close to the May 2014 level (9.6 m). The government's reported rise of "more than 4 metres" (Dynamic Ground Water Resources of Telangana 2023, Deccan Chronicle, 1 October 2023) compares 2013 with 2023 and uses the state's 1,771-piezometer network, which is not in the public export after 2019; it is quoted in the card as a claim, not reproduced.
 - **Limits:** a well mean over two to nine seasons is noisy, and a district figure is the mean of its paired wells, from 7 in Narayanpet and Wanaparthy to 52 in Rangareddy. CGWB dug wells and state-department bore wells tap different depths, so levels differ between agencies and districts for reasons other than recharge. Levels follow the monsoon far more than any project; the map shows change, not cause. The CGWB Ground Water Year Books for Telangana (2014-15, 2020-21, 2023-24, https://cgwb.gov.in/cgwbpnm/publications) were used to check magnitudes; they publish district ranges and percentages, not means.
+- **Telemetric network (added 19 Dec 2026):** the same mirror's "Groundwater Level Telemetric" resource (`f78f7b15-f325-4c39-a291-f44ad4e95334`, 29 million readings from automatic water-level recorders across India, several readings a day). Queries that filter on agency or location over the whole table exceed the datastore's 60-second limit, so `fetch_groundwater_telemetric` in `fetch_data.py` asks for one window of a million row ids at a time and has the datastore return one median per well and month (logger values outside −10 to 200 m below ground are dropped as spikes). A well-month that straddles two windows gets the two medians weighted by their reading counts, which is close to but not exactly the true median. Output: 29,993 well-months from 1,124 CGWB and state wells in the box, `data/raw/gw_telemetric_monthly.csv.gz` (0.2 MB, committed). Inside the state there are 1,085 wells (225 CGWB) from September 2020 to May 2025. The network shares no station code with the manual one, and its piezometers tap other depths than the dug wells, so it is **not** mixed into the before/after comparison or the curve. The Groundwater card reports it separately: in the 618 wells that recorded both Mays, 12.5 m below ground in May 2024 and 12.1 m in May 2025, a median change of +0.1 m (329 rose).
 
 ## 6l. CWC National Register of Large Dams 2019 (official dam register)
 
@@ -647,8 +648,15 @@ announced, not a forecast.
   state summary (168 completed + 16 under construction = 184). Output:
   `data/raw/cwc_nrld_2019_telangana.csv` (committed).
 - **Terms:** Government of India publication; cite the CWC.
-- **Used for:** nothing on the map yet; it is the reference for checking the
-  Wikipedia heights and years (section 6). Of the map's dams, 16 match a
+- **Used for:** dam heights on the map, in the 3D works layer and in the
+  diorama (`apply_cwc_register` in `build_web_data.py`, rebuilt 19 Dec 2026).
+  A dam takes the register's height when one register row lies within 4 km
+  and shares the first four letters of its name key (19 dams; the popup
+  says "CWC dam register"). The register's year only fills a year the map
+  lacks (Dindi 1943, Singotam 1931), because that column mixes the start and
+  the end of construction (Nagarjuna Sagar 1955, completed 1967). Its crest
+  lengths, which include the earth bunds (Sriram Sagar 15.6 km), are not used
+  for drawing. Before the switch: of the map's dams, 16 matched a
   register entry within 3 km; heights agree within 1 m for 7 of the 13 that
   have a height on both sides. The exceptions: Nizam Sagar 47.72 m (Wikipedia
   96), Mid Manair 30 m (45), Lower Manair 26.8 m (41), Upper Manair 20.3 m

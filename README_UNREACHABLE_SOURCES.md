@@ -42,7 +42,7 @@ machine (`curl`, 40 s limit, redirects followed). Results:
 | Wayback copy of the Mission Kakatiya portal | home page and `/missionkakatiya` 200; other subpages 429 (rate limit); the CDX index answered "Temporarily Offline" | A chart on `/missionkakatiya`: 46,530 tanks in total, 9,306 proposed for phase 1. No tank-wise list | **open** for the tank list |
 | indiawris.gov.in | 200, a browser app; arc.indiawris.gov.in 403 | Nothing (data API is POST-only, not scraped) | still worked around |
 | data.gov.in | 200 | Not needed: the India Data Portal mirror already supplies the readings | still worked around |
-| India Data Portal telemetric groundwater | Any count or bounding-box query still "took too long"; a plain filter on `agency_name = Telangana GW` without a total works (readings from November 2022, e.g. Boath_1) | Not pulled: its size cannot be counted | **open** |
+| India Data Portal telemetric groundwater | Whole-table filters still "took too long", but queries over windows of a million row ids answer in about 3 s | Monthly medians of 1,124 CGWB and state wells, 2020–2025 → `gw_telemetric_monthly.csv.gz` (`DATA_SOURCES.md` 6j) | **resolved** |
 | Overpass: overpass-api.de / kumi / private.coffee / maps.mail.ru | 000 (this machine is banned) / 500 / 500 / 200 | Not re-fetched: the committed snapshots and Overture cover the needs | still worked around |
 
 ---

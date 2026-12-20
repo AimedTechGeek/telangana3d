@@ -1843,6 +1843,12 @@ function renderGroundwater(data) {
   summary.append('India-WRIS publishes May readings from ', bold(indian(s.wells)), ` monitoring wells inside Telangana (${indian(s.cgwb)} CGWB, ${indian(s.wells - s.cgwb)} state department). In the `,
                  bold(indian(s.wells_both)), ` wells measured in both windows the water table stood `, bold(metres(s.before)), ` below ground in May ${gwYears(data.before)} and `,
                  bold(metres(s.after)), ` in May ${gwYears(data.after)}: a median change of `, bold(signedMetres(s.change)), ` (it rose in ${Math.round((100 * s.rising) / s.wells_both)} % of wells).`);
+  const tm = data.telemetric;
+  if (tm) {   // a separate network of automatic loggers: never mixed into the before/after comparison above
+    summary.append(' A second network of ', bold(indian(tm.wells)), ` automatic loggers (${indian(tm.cgwb)} CGWB) carries the record on to ${tm.last_month.slice(0, 4)}: in the `,
+                   bold(indian(tm.wells_both)), ` that recorded both Mays the water table stood `, bold(metres(tm.before)), ` below ground in May ${tm.previous} and `,
+                   bold(metres(tm.after)), ` in May ${tm.last}, a median change of `, bold(signedMetres(tm.change)), '.');
+  }
   const chart = $('gw-chart');
   chart.textContent = '';
   chart.appendChild(depthChart(data.chart.map((c) => [c.year, c.depth]), 320, 120, true));
@@ -2271,7 +2277,7 @@ function openDamPopup(dam) {
   const rows = [
     ['Status', pending ? `${STATUS_LABEL[dam.status]}${dam.target ? `, target ${dam.target}` : ''}` : null],
     ['Scheme', dam.scheme],
-    ['Height', dam.height ? `${dam.height} m` : (damsWithAssumedWall.has(damsData.indexOf(dam)) ? 'height unknown, drawn 15 m' : null)],
+    ['Height', dam.height ? `${dam.height} m${dam.height_src ? ' (CWC dam register)' : ''}` : (damsWithAssumedWall.has(damsData.indexOf(dam)) ? 'height unknown, drawn 15 m' : null)],
     ['Terrain', dam.elev_m ? `${dam.elev_m} m above sea level` : null],
     [pending ? 'Years' : 'Built', pending ? pendingYears(dam) : damYears(dam)],
     ['Average inflow', dam.inflow_q ? `${dam.inflow_q.toLocaleString('en-IN')} m³/s${dam.inflow_name ? ` · ${dam.inflow_name}` : ''}` : null],

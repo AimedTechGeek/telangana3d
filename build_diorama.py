@@ -372,7 +372,9 @@ def build_dams(dams: gpd.GeoDataFrame, crests: gpd.GeoDataFrame, flow: gpd.GeoDa
         lines = crests[crests["name"] == dam["name"]]
         river = big[big.distance(dam.geometry) < RIVER_SEARCH_M]
         river_line = river.geometry[river["q"].idxmax()] if len(river) else None
-        height = spec["height"] or (float(lines["height"].max()) if len(lines) and lines["height"].notna().any() else None)
+        # dams.json carries the CWC register's height where the dam is in it, else the article's
+        known = dam["height"] if isinstance(dam["height"], (int, float)) and not math.isnan(dam["height"]) else None
+        height = known or spec["height"] or (float(lines["height"].max()) if len(lines) and lines["height"].notna().any() else None)
         if len(lines):
             axis = max(line_parts(max(lines.geometry, key=lambda g: g.length)), key=lambda g: g.length)
             hit = axis.intersection(river_line) if river_line is not None else None

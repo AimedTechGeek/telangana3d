@@ -14,6 +14,7 @@ Sources (all public, no auth):
 - OpenStreetMap water bodies (tanks, lakes, reservoirs) in a box around the state, as polygons
 - India-WRIS groundwater level readings of the CGWB and Telangana Ground Water Department
   monitoring wells (manual network), via the India Data Portal datastore mirror
+- the same agencies' telemetric (DWLR) wells, reduced to monthly medians by the datastore
 - ESA WorldCover 2021 land cover (10 m), read at 320 m from the cloud-optimised tiles
 - CWC National Register of Large Dams 2019, Telangana table (official dam heights, years, types)
 """
@@ -276,6 +277,64 @@ def fetch_groundwater_levels() -> None:
     print(f"fetched {target.name} ({target.stat().st_size / 1e6:.1f} MB, {len(rows):,} readings)")
 
 
+IDP_GW_TELEMETRIC = "f78f7b15-f325-4c39-a291-f44ad4e95334"    # resource "Groundwater Level Telemetric" (DWLR, every few hours)
+GW_ID_WINDOW = 1_000_000          # the datastore cancels queries after 60 s; a GROUP BY over one window of row ids takes ~3 s
+GW_TELEMETRIC_RANGE_M = (-10, 200)  # the loggers record a few spikes of hundreds of metres; depth to water outside this is noise
+
+
+def fetch_groundwater_telemetric() -> None:
+    """Monthly median depth to water of every CGWB and Telangana GW telemetric well in the box (gzipped CSV).
+
+    The raw table holds ~3 million readings for these wells, so the datastore reduces them to one median per
+    well and month, window by window over the row ids (a filter on agency alone scans 29 million rows and times out).
+    """
+    target = RAW / "gw_telemetric_monthly.csv.gz"
+    if target.exists():
+        print(f"cached  {target.name}")
+        return
+    south, north, west, east = GW_BBOX
+    low, high = GW_TELEMETRIC_RANGE_M
+    last = requests.get(IDP_SQL_URL, params={"sql": f'SELECT max(_id) AS m FROM "{IDP_GW_TELEMETRIC}"'}, timeout=120).json()
+    max_id = last["result"]["records"][0]["m"]
+    parts: dict[tuple[str, str], dict] = {}
+    for start in range(1, max_id + 1, GW_ID_WINDOW):
+        sql = (f"SELECT station_code, max(station_name) AS station_name, max(agency_name) AS agency_name, "
+               f"max(well_type) AS well_type, max(latitude) AS latitude, max(longitude) AS longitude, max(well_depth) AS well_depth, "
+               f"to_char(date::date, 'YYYY-MM') AS month, count(*) AS readings, "
+               f"percentile_cont(0.5) WITHIN GROUP (ORDER BY -data_value) AS depth_m "
+               f'FROM "{IDP_GW_TELEMETRIC}" WHERE _id BETWEEN {start} AND {start + GW_ID_WINDOW - 1} '
+               f"AND agency_name IN ({', '.join(repr(a) for a in GW_AGENCIES)}) AND data_type_code = 'GGZ' "
+               f"AND latitude BETWEEN {south} AND {north} AND longitude BETWEEN {west} AND {east} "
+               f"AND data_value BETWEEN {-high} AND {-low} GROUP BY station_code, month")
+        for attempt in range(5):
+            response = requests.get(IDP_SQL_URL, params={"sql": sql}, timeout=300)
+            if response.ok and response.json().get("success"):
+                break
+            print(f"  datastore {response.status_code} ({response.text[:80]!r}), retrying")
+            time.sleep(20 * (attempt + 1))
+        response.raise_for_status()
+        records = response.json()["result"]["records"]
+        if len(records) >= 32000:
+            raise RuntimeError(f"window from id {start} hit the datastore's row cap; make GW_ID_WINDOW smaller")
+        for r in records:
+            key = (r["station_code"], r["month"])
+            if key in parts:   # a well-month split across two windows: weight the two medians by their reading counts
+                old = parts[key]
+                n = old["readings"] + r["readings"]
+                r["depth_m"] = (old["depth_m"] * old["readings"] + r["depth_m"] * r["readings"]) / n
+                r["readings"] = n
+            parts[key] = r
+        print(f"  ids to {start + GW_ID_WINDOW - 1:,}: {len(parts):,} well-months so far")
+    columns = ("station_code", "station_name", "agency_name", "well_type", "latitude", "longitude", "well_depth",
+               "month", "readings", "depth_m")
+    with gzip.open(target, "wt", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for key in sorted(parts):
+            writer.writerow(parts[key] | {"depth_m": round(float(parts[key]["depth_m"]), 3)})
+    print(f"fetched {target.name} ({target.stat().st_size / 1e6:.2f} MB, {len(parts):,} well-months)")
+
+
 # ESA WorldCover 2021 (v200, CC BY 4.0): 10 m land cover in 3-degree COG tiles on AWS. Only the 1/32
 # overview (320 m) is read, straight from the cloud files, and written as one small mosaic.
 WORLDCOVER_URL = "https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/ESA_WorldCover_10m_2021_v200_{tile}_Map.tif"
@@ -484,6 +543,7 @@ if __name__ == "__main__":
     fetch_osm_water()
     fetch_osm_water_relations()
     fetch_groundwater_levels()
+    fetch_groundwater_telemetric()
     fetch_worldcover()
     fetch_proposal_places()
     fetch_cropland()

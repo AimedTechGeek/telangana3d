@@ -12,7 +12,7 @@ Outputs:
 - web/data/rivers.json        Godavari and Krishna elevation + average flow profiles
 - web/data/flow.geojson       HydroRIVERS reaches with modelled average discharge (m3/s)
 - web/data/flow_summary.json  peak flow per river and average flow per district
-- web/data/dams.json          dams and barrages from Wikipedia infoboxes (height, river)
+- web/data/dams.json          dams and barrages from Wikipedia infoboxes (river, years), heights from the CWC register
 - web/data/dam_lines.geojson  OSM dam crest lines of the dams above, with height, for the 3D walls
 - web/data/links.geojson      schematic Kaleshwaram water links between those structures
 - web/data/pumphouses.json    Kaleshwaram pump houses from OpenStreetMap
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import csv
 import json
 import math
 import re
@@ -840,6 +841,7 @@ def build_dams(state: gpd.GeoDataFrame, reaches: gpd.GeoDataFrame) -> list[dict]
             dam.setdefault(key, default)
         if dam["river"] is None and dam["scheme"]:
             dam["river"] = f"{dam['scheme']} (off-river)"
+    apply_cwc_register(dams)
     attach_inflow(dams, reaches)
     dams.sort(key=lambda d: (d["height"] is None, -(d["height"] or 0)))
     return dams
@@ -853,6 +855,43 @@ def infobox_status(value: str | None, opened: int | None) -> str:
     if re.search(r"^uc$|construction", status) and not opened:
         return "under construction"
     return "operational"
+
+
+NRLD_MATCH_KM = 4.0      # Himayat Sagar's register point lies 3.6 km from the article's; the next nearest stranger is 6.5 km off
+NRLD_HEIGHT_RANGE_M = (10, 130)   # every Telangana row passes; a value outside would mean a parsing error
+
+
+def nrld_key(name: str) -> str:
+    """dam_key without a leading 'sri', cut to four letters: Kaddam/Kaddem, Shanigaram/Shanigram and
+    Sri Komaram Bheem/Komarambhim agree on it, and no two dams within NRLD_MATCH_KM of each other do."""
+    return re.sub(r"^sri", "", dam_key(name))[:4]
+
+
+def apply_cwc_register(dams: list[dict]) -> None:
+    """Heights from the CWC National Register of Large Dams 2019 wherever a dam matches by name and place.
+
+    The register's height (above the lowest foundation) replaces the article's. Its year column mixes the start
+    and the end of construction (Nagarjuna Sagar 1955, completed 1967), so it only fills a year the map lacks.
+    """
+    rows = list(csv.DictReader((RAW / "cwc_nrld_2019_telangana.csv").open(encoding="utf-8")))
+    low, high = NRLD_HEIGHT_RANGE_M
+    matched = []
+    for dam in dams:
+        near = [(math.hypot((float(r["lat"]) - dam["lat"]) * 111.0, (float(r["lon"]) - dam["lon"]) * 111.0 * math.cos(math.radians(dam["lat"]))), r)
+                for r in rows if nrld_key(r["name"]) == nrld_key(dam["name"])]
+        near = [(km, r) for km, r in near if km <= NRLD_MATCH_KM]
+        if not near:
+            continue
+        row = min(near, key=lambda pair: pair[0])[1]
+        height = float(row["height_m"])
+        if not low <= height <= high:
+            raise ValueError(f"register height {height} m for {row['name']} is outside {NRLD_HEIGHT_RANGE_M}")
+        before = dam.get("height")
+        dam["height"], dam["height_src"], dam["nrld"] = round(height, 1), "CWC National Register of Large Dams 2019", row["pic"]
+        if dam.get("opened") is None and row["year"] and dam.get("status") == "operational":
+            dam["opened"] = int(row["year"])
+        matched.append(f"{dam['name']} {before}->{dam['height']}")
+    print(f"CWC register: heights for {len(matched)} dams: {', '.join(matched)}")
 
 
 def attach_inflow(dams: list[dict], reaches: gpd.GeoDataFrame) -> None:
@@ -1340,7 +1379,8 @@ def build_reservoirs(dams: list[dict], sampler: DemSampler) -> dict:
 # --- groundwater (India-WRIS monitoring wells) -------------------------------
 
 GW_BEFORE = (2010, 2014)                          # pre-monsoon (May) seasons up to the last one before the state formed
-GW_AFTER = (2015, 2023)                           # the public export ends in 2019 for the state network and 2023 for CGWB
+GW_AFTER = (2015, 2023)                           # the manual export ends in 2019 for the state network and 2023 for CGWB
+GW_TELEMETRIC_FROM = "2020-01"                    # the telemetric table's few older months are stray test rows (1999, 2000, 2005)
 GW_MIN_SEASONS = 2                                # May readings a window mean needs (the state network left two thirds blank before 2015)
 GW_MAX_DEPTH_M = 100.0                            # two readings above this are typos; the deepest CGWB level is 97 m
 GW_CHART_MIN_SEASONS = 10                         # wells that carry the year-by-year state curve
@@ -1349,7 +1389,8 @@ GW_CHART_FROM = 2005
 GW_AGENCY = {"CGWB": "CGWB", "Telangana GW": "Telangana GWD"}
 GW_SOURCE = {"name": "India-WRIS, Groundwater Level Collected Manually (India Data Portal mirror of the May 2025 export)",
              "url": "https://ckandev.indiadataportal.com/dataset/groundwater-level/resource/06d6e79c-61ac-46bb-9e03-c7138911c619",
-             "wris_url": "https://indiawris.gov.in/wris/#/groundWater"}
+             "wris_url": "https://indiawris.gov.in/wris/#/groundWater",
+             "telemetric_url": "https://ckandev.indiadataportal.com/dataset/groundwater-level/resource/f78f7b15-f325-4c39-a291-f44ad4e95334"}
 
 
 def build_groundwater(districts: gpd.GeoDataFrame) -> tuple[dict, dict]:
@@ -1422,11 +1463,43 @@ def build_groundwater(districts: gpd.GeoDataFrame) -> tuple[dict, dict]:
         "chart": chart, "chart_wells": int(len(chart_wells)), "chart_min_seasons": GW_CHART_MIN_SEASONS,
         "districts": per_district,
     }
+    summary["telemetric"] = telemetric_summary(districts)
     state = summary["state"]
     print(f"groundwater: {state['wells']} wells inside the state ({state['cgwb']} CGWB), {state['wells_both']} with May readings in both "
           f"windows: {state['before']} m -> {state['after']} m below ground, median change {state['change']:+} m, {state['rising']} rose; "
           f"curve from {summary['chart_wells']} wells over {len(chart)} years")
     return {"type": "FeatureCollection", "features": features}, summary
+
+
+def telemetric_summary(districts: gpd.GeoDataFrame) -> dict | None:
+    """The CGWB and state telemetric (DWLR) wells: a separate network from the manual one (no station code is shared, and its
+    piezometers tap other depths than the dug wells), so it is summarised on its own: the latest May and the change between
+    the last two Mays in the wells that recorded both."""
+    path = RAW / "gw_telemetric_monthly.csv.gz"
+    if not path.exists():
+        return None
+    months = pd.read_csv(path)
+    months = months[(months["month"] >= GW_TELEMETRIC_FROM) & months["depth_m"].between(0, GW_MAX_DEPTH_M)]
+    wells = months.drop_duplicates("station_code").set_index("station_code")
+    points = gpd.GeoDataFrame(wells, geometry=gpd.points_from_xy(wells["longitude"], wells["latitude"]), crs=WGS84)
+    inside = gpd.sjoin(points, districts.to_crs(WGS84)[["geometry"]], how="inner", predicate="within")
+    months = months[months["station_code"].isin(set(inside.index))]
+    may = months[months["month"].str.endswith("-05")].assign(year=lambda m: m["month"].str[:4].astype(int))
+    by_year = may.pivot_table(index="station_code", columns="year", values="depth_m")
+    last, previous = int(by_year.columns.max()), int(by_year.columns.max()) - 1
+    both = by_year[[previous, last]].dropna()
+    change = both[previous] - both[last]                       # positive: shallower, the water table rose
+    agency = months.drop_duplicates("station_code").set_index("station_code")["agency_name"]
+    result = {"wells": int(months["station_code"].nunique()), "cgwb": int((agency == "CGWB").sum()),
+              "first_month": str(months["month"].min()), "last_month": str(months["month"].max()),
+              "may": [{"year": int(y), "wells": int(by_year[y].notna().sum()), "mean": round(float(by_year[y].mean()), 2)} for y in by_year.columns],
+              "last": last, "previous": previous, "wells_both": int(len(both)),
+              "before": round(float(both[previous].mean()), 2), "after": round(float(both[last].mean()), 2),
+              "change": round(float(change.median()), 2), "rising": int((change > 0).sum())}
+    print(f"groundwater, telemetric: {result['wells']} wells inside the state ({result['cgwb']} CGWB), {result['first_month']} to "
+          f"{result['last_month']}; May {previous} -> {last} in {len(both)} wells: {result['before']} -> {result['after']} m, "
+          f"median change {result['change']:+} m")
+    return result
 
 
 # --- cropland (GLAD) --------------------------------------------------------

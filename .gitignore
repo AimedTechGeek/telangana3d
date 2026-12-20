@@ -16,6 +16,7 @@ data/raw/*
 !data/raw/osm_water.json
 !data/raw/osm_water_relations.json
 !data/raw/gw_levels.csv.gz
+!data/raw/gw_telemetric_monthly.csv.gz
 !data/raw/worldcover_320m.tif
 !data/raw/nominatim_proposal.json
 !data/raw/wikipedia_dams.json
