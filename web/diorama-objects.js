@@ -80,6 +80,14 @@ function waterParts(name, { sill, top }) {
           { geometry: quad(b.min.x, b.max.x, b.min.y + H * 0.035, b.max.z, b.min.y + H * 0.035, b.max.z + D * 1.6), material: foamMaterial() }];
 }
 const WATER_PARTS = { barrage_bay: { sill: 0.45, top: 0.36 }, dam_spillway_bay: { sill: 0.4, top: 0.8 } };
+// A working pump house, in the model's metres (blender/diorama_assets.py): churning water in the forebay on -Z where
+// the pumps draw, a boiling surface in the delivery cistern on +Z, and the outfall running on into the canal.
+function pumpWaterParts() {
+  const flat = (x, z0, z1, y) => quad(-x, x, y, z0, y, z1);
+  return [{ geometry: flat(50, -60, -21, 0.6), material: foamMaterial() },
+          { geometry: flat(41, 72, 93, 29.4), material: foamMaterial() },
+          { geometry: quad(-14, 14, 29.0, 95, 24.5, 150), material: sheetMaterial() }];
+}
 
 const models = {};
 export async function loadModels() {
@@ -165,8 +173,9 @@ export function buildObjects(ctx) {
     const banks = [samples[0], samples[samples.length - 1]];
     const heightM = Math.min(BARRAGE_HEIGHT_M.max, Math.max(BARRAGE_HEIGHT_M.min, Math.min(...banks) - bed));
     const sy = heightM / BAY.height * workScale(heightM, exag) / 1000;   // model metres -> scene km
-    const info = { title: b.n, lines: [b.gates ? `${b.gates} gates${b.est ? ' (estimated from length)' : ''}, ${(b.len / 1000).toFixed(2)} km` : `${(b.len / 1000).toFixed(2)} km, no published gate design`,
-                                       b.st, `drawn ${Math.round(heightM)} m high (from the bank heights, approximate)`] };
+    const info = { title: b.n, lines: [b.st === 'free flow' ? 'gates kept open (free flow) since 2023: NDSA found it unsafe to hold water until rehabilitated' : null,
+                                       b.gates ? `${b.gates} gates${b.est ? ' (estimated from length)' : ''}, ${(b.len / 1000).toFixed(2)} km` : `${(b.len / 1000).toFixed(2)} km, no published gate design`,
+                                       b.st, `drawn ${Math.round(heightM)} m high (from the bank heights, approximate)`].filter(Boolean) };
     const y = yOf(bed);
     if (b.gates > 0) {
       const pitch = length / b.gates;
@@ -296,16 +305,33 @@ export function buildObjects(ctx) {
   // ---- pump houses, facing along their lift link ----
   if (vectors.pumps.length) {
     const pumps = instanced('pumphouse', vectors.pumps.length);
-    pumps.userData.infoOf = (i) => { const p = vectors.pumps[i]; return { title: p.n, lines: [p.s, p.st, p.pw] }; };
+    pumps.userData.infoOf = (i) => {
+      const p = vectors.pumps[i];
+      return { title: p.n, lines: [p.s, p.note, p.st === 'idle' ? 'idle since Oct 2023 (Link I barrages in free flow, NDSA)' : p.st, p.pw].filter(Boolean) };
+    };
     pickables.add(pumps);
+    const working = vectors.pumps.filter((p) => p.st === 'operational');
+    const churn = new THREE.Group();
+    for (const { geometry, material } of pumpWaterParts()) {
+      const mesh = new THREE.InstancedMesh(geometry, material, Math.max(1, working.length));
+      mesh.count = working.length;
+      mesh.renderOrder = 8;
+      mesh.raycast = () => {};
+      churn.add(mesh);
+    }
+    group.add(churn);
     scaled.push({ kind: 'pump', update: (boost) => {
+      let w = 0;
       vectors.pumps.forEach((p, i) => {
         const x = km(p.x), z = km(p.y), g = ground(x, z);
         const heading = Math.atan2(Math.cos(p.a ?? 0), Math.sin(p.a ?? 0));
         const s = PUMP_M * boost / 1000;
-        pumps.userData.setMatrix(i, compose(x, yOf(Number.isFinite(g) ? g : ctx.region.min), z, heading, s, s, s));
+        const matrix = compose(x, yOf(Number.isFinite(g) ? g : ctx.region.min), z, heading, s, s, s);
+        pumps.userData.setMatrix(i, matrix);
+        if (p.st === 'operational') { const k = w++; churn.children.forEach((mesh) => mesh.setMatrixAt(k, matrix)); }
       });
       pumps.userData.commit();
+      churn.children.forEach((mesh) => { mesh.instanceMatrix.needsUpdate = true; mesh.computeBoundingSphere(); });
     } });
   }
 

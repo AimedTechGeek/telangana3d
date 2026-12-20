@@ -17,7 +17,7 @@ const ELEV_STOPS = [[0, '#d7e3c4'], [0.3, '#eef0de'], [0.6, '#f3ead7'], [0.85, '
 const COLOURS = {
   river: '#2474c6', water: '#6aaee0', lake: '#5ea6dc', lakeEdge: '#3c76a6', sky: '#dcebf7', canal: '#c2410c', main: '#9a3412', tunnel: '#7c2d12', building: '#f59e0b',
   pipe: '#d4895a', border: '#41506b', hot: '#b9742b', wallTop: '#a3ad86', wallBottom: '#7a6650',
-  link: { operational: '#0f766e', 'in progress': '#f59e0b', planned: '#a855f7' },
+  link: { operational: '#0f766e', idle: '#8aa39f', 'in progress': '#f59e0b', planned: '#a855f7' },
 };
 // Block sides as rock strata (light topsoil, then darker bands downwards), after the layered island sides of the
 // skichart dioramas; the bands are level across the whole block, so they read as geology rather than as shading.
@@ -27,6 +27,7 @@ const STRATA_BELOW = 3;                // rock bands between the floor and the r
 // so it reads the same at every zoom; rivers go faster with more average flow (HydroRIVERS), lifts pulse uphill.
 const FLOW_PERIODS = 18;               // streaks across the block's width at the opening view
 const REDUCED_MOTION = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const RELIEF_SLOPE_FULL = 0.25;        // build_diorama.py: slope stored at the end of the relief texture's 8-bit range
 const DEBUG = new URLSearchParams(location.search).has('debug');
 
 const $ = (id) => document.getElementById(id);
@@ -101,7 +102,7 @@ function groundNearM(x, z) {
 const yOf = (m) => (m - region.min) * exag / 1000;
 
 // ---------- terrain block ----------
-function buildTerrain(waterTexture) {
+function buildTerrain(waterTexture, reliefTexture) {
   const { nx, ny, cell, nodata } = { ...region, nodata: manifest.nodata };
   const cellKm = cell / 1000;
   const W = nx * cellKm, H = ny * cellKm;
@@ -121,7 +122,7 @@ function buildTerrain(waterTexture) {
   top.setAttribute('elev', new THREE.BufferAttribute(elev, 1));
   top.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   top.setIndex(new THREE.BufferAttribute(index, 1));
-  const topMesh = new THREE.Mesh(top, terrainMaterial(waterTexture));
+  const topMesh = new THREE.Mesh(top, terrainMaterial(waterTexture, reliefTexture));
   topMesh.receiveShadow = topMesh.castShadow = true;
 
   // Walls: every triangle edge used once is on the boundary; drop it to the floor in level rock bands under a
@@ -200,8 +201,11 @@ function contourStep(relief) {
   return [5, 10, 20, 25, 50, 100, 200].find((s) => s >= raw) ?? 200;
 }
 
-function terrainMaterial(waterTexture) {
-  const mat = new THREE.MeshStandardMaterial({ flatShading: true, roughness: 0.95, metalness: 0 });
+// The surface is lit from the relief texture (ground slope at the DEM's 90 m) rather than from the mesh's facets, so
+// hills read crisply at any zoom; river channels in the water texture carry a flow direction and their ripples move
+// downstream (build_diorama.py, write_water_texture).
+function terrainMaterial(waterTexture, reliefTexture) {
+  const mat = new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0 });
   const relief = Math.max(1, region.max - region.min);
   const stops = ELEV_STOPS.map(([t, c]) => new THREE.Color(c));
   mat.onBeforeCompile = (shader) => {
@@ -212,13 +216,21 @@ function terrainMaterial(waterTexture) {
     shader.uniforms.uWaterColour = { value: new THREE.Color(COLOURS.lake) };
     shader.uniforms.uStops = { value: stops };
     shader.uniforms.uStopT = { value: ELEV_STOPS.map(([t]) => t) };
+    shader.uniforms.uReliefTex = { value: reliefTexture };
+    shader.uniforms.uExag = { value: exag };
+    shader.uniforms.uTime = FX.uTime;
+    shader.uniforms.uOrbit = ORBIT;
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute float elev;\nvarying float vElev;\nvarying vec2 vUvD;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvElev = elev;\nvUvD = uv;');
+      .replace('#include <common>', '#include <common>\nattribute float elev;\nvarying float vElev;\nvarying vec2 vUvD;\nvarying vec3 vWorldT;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvElev = elev;\nvUvD = uv;\nvWorldT = (modelMatrix * vec4(transformed, 1.0)).xyz;');
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>
-        varying float vElev; varying vec2 vUvD;
+        varying float vElev; varying vec2 vUvD; varying vec3 vWorldT;
         uniform float uMin, uRelief, uStep; uniform sampler2D uWater; uniform vec3 uWaterColour;
+        uniform sampler2D uReliefTex; uniform float uExag, uTime, uOrbit;
+        float hashT(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        float noiseT(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(hashT(i), hashT(i + vec2(1, 0)), f.x), mix(hashT(i + vec2(0, 1)), hashT(i + vec2(1, 1)), f.x), f.y); }
         uniform vec3 uStops[${stops.length}]; uniform float uStopT[${stops.length}];
         vec3 elevRamp(float t) {
           vec3 c = uStops[0];
@@ -232,8 +244,27 @@ function terrainMaterial(waterTexture) {
         float line = 1.0 - smoothstep(0.0, w * 1.2, min(fract(h), 1.0 - fract(h)));
         float major = step(0.5, 1.0 - abs(mod(floor(h + 0.5), 5.0)));
         diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.45, 0.42, 0.36), line * (0.18 + 0.22 * major) * (1.0 - smoothstep(0.3, 1.0, w)));
-        float water = texture2D(uWater, vUvD).r;
-        diffuseColor.rgb = mix(diffuseColor.rgb, uWaterColour, water * 0.92);`);
+        vec4 wt = texture2D(uWater, vUvD);
+        float water = wt.r;
+        vec3 wcol = uWaterColour;
+        vec2 flow = (wt.gb * 255.0 - 128.0) / 127.0;
+        float fl = length(flow);
+        if (fl > 0.05 && water > 0.0) {
+          // streaks drawn out along the current, drifting downstream; scale follows the zoom, fading where too fine
+          vec2 dir = flow / fl;
+          vec2 p = vWorldT.xz / max(0.02, uOrbit * 0.018);
+          vec2 q = vec2(dot(p, dir) * 0.45, dot(p, vec2(-dir.y, dir.x)) * 2.4);
+          float n = 0.65 * noiseT(q - vec2(uTime * (0.6 + fl), 0.0)) + 0.35 * noiseT(q * 2.3 + 5.1 - vec2(uTime * (1.1 + 1.5 * fl), 0.0));
+          float fade = 1.0 - smoothstep(0.35, 1.0, length(fwidth(q)));
+          wcol = mix(wcol * 0.9, vec3(0.86, 0.94, 1.0), smoothstep(0.5, 0.88, n) * 0.5 * fade);
+        }
+        diffuseColor.rgb = mix(diffuseColor.rgb, wcol, water * 0.92);`)
+      .replace('#include <normal_fragment_begin>', `#include <normal_fragment_begin>
+        vec3 rel = texture2D(uReliefTex, vUvD).rgb;
+        if (rel.b > 0.5) {
+          vec2 slope = (rel.rg * 255.0 - 128.0) / 127.0 * ${RELIEF_SLOPE_FULL.toFixed(3)};
+          normal = normalize((viewMatrix * vec4(-slope.x * uExag, 1.0, -slope.y * uExag, 0.0)).xyz);
+        }`);
   };
   return mat;
 }
@@ -319,9 +350,12 @@ function ribbonMesh(geometry, order, opacity = 1) {
       .replace('#include <common>', '#include <common>\nvarying vec3 vFlow;\nuniform float uTime;')
       .replace('#include <color_fragment>', `#include <color_fragment>
         if (vFlow.y > 0.0) {
+          // soft glints of a lighter shade of the line's own colour, two trains out of step, rather than white dashes
           float f = fract(vFlow.x - uTime * vFlow.y + vFlow.z);
-          float head = smoothstep(0.5, 0.96, f) * (1.0 - smoothstep(0.96, 1.0, f));
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.97, 0.99, 1.0), head * 0.72);
+          float g = fract(vFlow.x * 2.6 - uTime * vFlow.y * 1.7 + vFlow.z * 3.1);
+          float glint = smoothstep(0.62, 0.95, f) * (1.0 - smoothstep(0.95, 1.0, f)) * 0.55
+                      + smoothstep(0.8, 0.97, g) * (1.0 - smoothstep(0.97, 1.0, g)) * 0.3;
+          diffuseColor.rgb = mix(diffuseColor.rgb, mix(diffuseColor.rgb, vec3(0.92, 0.97, 1.0), 0.7), glint);
         }`);
   };
   mat.customProgramCacheKey = () => `ribbon-${fullWidthAt.toFixed(3)}`;
@@ -341,11 +375,18 @@ function buildLines() {
   group.add(ribbonMesh(ribbonGeometry(vectors.rivers, riverWidth, () => COLOURS.river, { slopes, flow: riverPace }), 1));
   const canalColour = (c) => (c.c ? COLOURS.building : c.k === 'tunnel' ? COLOURS.tunnel : c.k === 'main' ? COLOURS.main : COLOURS.canal);
   group.add(ribbonMesh(ribbonGeometry(vectors.canals, (c) => unit * (c.k === 'main' ? 0.9 : 0.55), canalColour,
-                                      { dash: (c) => c.k === 'tunnel', slopes, flow: (c) => (c.c ? 0 : 0.45) }), 2));
+                                      { dash: (c) => c.k === 'tunnel', slopes,
+                                        // lifts and tunnels carry their flow on the KLIS routes (links), drawn over them
+                                        flow: (c) => (c.c || /pressure main|tunnel/i.test(c.s) ? 0 : 0.45) }), 2));
   group.add(ribbonMesh(ribbonGeometry(vectors.conduits, () => unit * 0.4, (c) => (c.c ? COLOURS.building : c.k === 'tunnel' ? COLOURS.tunnel : COLOURS.pipe),
                                       { dash: (c) => c.k === 'tunnel' }), 3));
-  group.add(ribbonMesh(ribbonGeometry(vectors.links, () => unit * 1.3, (l) => COLOURS.link[l.st] ?? COLOURS.link.planned,
-                                      { dash: (l) => l.st !== 'operational', flow: (l) => (l.st === 'operational' ? 0.7 : 0) }), 4, 0.9));
+  // Links: a KLIS route is drawn piece by piece (via = main, tunnel, canal, or gap where no conduit is mapped); a link
+  // without a route is one schematic arc. Only working links move; idle ones (Link I since 2023) stay still.
+  const built = (l) => l.st === 'operational' || l.st === 'idle';
+  group.add(ribbonMesh(ribbonGeometry(vectors.links, (l) => unit * (l.via === 'gap' ? 0.8 : l.via === 'main' ? 1.4 : 1.1),
+                                      (l) => COLOURS.link[l.st] ?? COLOURS.link.planned,
+                                      { dash: (l) => !built(l) || l.via === 'gap' || l.via === 'tunnel',
+                                        flow: (l) => (l.st === 'operational' ? (l.via === 'main' ? 0.85 : 0.6) : 0) }), 4, 0.9));
   if (vectors.districts) {
     const rings = vectors.districts.flatMap((d) => d.rings.map((p) => ({ p })));
     group.add(ribbonMesh(ribbonGeometry(rings, () => unit * 0.35, () => COLOURS.border), 5, 0.55));
@@ -595,7 +636,7 @@ function rebuild(keepCamera = false) {
   if (root) { scene.remove(root); retired.push(root); }
   hotDistrict = null; hotMesh = null;
   root = new THREE.Group();
-  root.add(...buildTerrain(waterTexture));
+  root.add(...buildTerrain(waterTexture, reliefTexture));
   root.add(buildLakes());
   root.add(buildLines());
   const works = buildWorks();
@@ -612,22 +653,25 @@ function rebuild(keepCamera = false) {
   fitShadow(true);
 }
 
-let waterTexture = null, loadToken = 0;
+let waterTexture = null, reliefTexture = null, loadToken = 0;
 async function loadRegion(slug) {
   const token = ++loadToken;
   const meta = manifest.regions.find((r) => r.slug === slug) ?? manifest.regions[0];
   $('loading').hidden = false;
   tip.hidden = true;
-  const [buf, vec, tex, bld] = await Promise.all([
+  const [buf, vec, tex, rel, bld] = await Promise.all([
     fetch(`${DATA}${meta.slug}.bin`).then((r) => r.arrayBuffer()),
     fetch(`${DATA}${meta.slug}.json`).then((r) => r.json()),
     new THREE.TextureLoader().loadAsync(`${DATA}${meta.slug}.png`),
+    new THREE.TextureLoader().loadAsync(`${DATA}${meta.slug}.relief.png`),
     meta.buildings ? fetch(`${DATA}${meta.slug}.buildings.bin`).then((r) => r.arrayBuffer()) : null,
   ]);
   if (token !== loadToken) return;
   region = meta; grid = new Int16Array(buf); vectors = vec; topology = null; buildings = bld ? new Int16Array(bld) : null;
   tex.flipY = false; tex.colorSpace = THREE.NoColorSpace; tex.anisotropy = 4; tex.needsUpdate = true;
   waterTexture?.dispose(); waterTexture = tex;
+  rel.flipY = false; rel.colorSpace = THREE.NoColorSpace; rel.anisotropy = 4; rel.needsUpdate = true;
+  reliefTexture?.dispose(); reliefTexture = rel;
   exag = defaultExaggeration(region);
   $('exag').value = exag; $('exag-out').textContent = exag;
   rebuild();

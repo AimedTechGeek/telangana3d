@@ -669,6 +669,35 @@ announced, not a forecast.
   CWC publications page (https://cwc.gov.in/publication/nrld) links only the
   2018 and 2019 editions.
 
+## 6m. Kaleshwaram in the 3D diorama: pump houses, routes and 2025 status
+
+- **Routes.** In the diorama only (`build_diorama.py`, `route_klis`), five KLIS links follow the water through their
+  pump houses along the mapped OSM pressure mains, tunnels and canals (`conduits.geojson`, `canals.geojson`), with
+  a straight schematic piece where no mapped conduit joins up. The build log gives the split, for example Link II
+  40.3 km mapped and 24.7 km schematic (Gayatri to Mid Manair). The main map still draws the schematic arcs of
+  `links.geojson`.
+- **Pump houses that OSM maps without a name.** These are identified by where they stand, using Nominatim place
+  positions, and by the conduits that start and end at them:
+  - way 817356434, 0.5 km from the Medaram sub-station in Dharmaram mandal: Nandi pump house (Package 6);
+  - way 817356439, at the end of the conduits from Medaram, 8 km west of Ramadugu: Gayatri pump house (Laxmipur,
+    Package 8, underground);
+  - node 12720470788, 0.9 km from Tukkapur: Tukkapur pump house (Package 12, which lifts Ranganayaka Sagar water into
+    Mallanna Sagar).
+
+  The names and roles come from the CAG audit (2024, chapter V, Link-II "via Medaram"), Wikipedia (Ramadugu and
+  Medaram pumping stations) and press reports ([Hans India](https://www.thehansindia.com/posts/index/Business/2018-06-28/Bahubali-pumps-330m-below-ground-level/393135),
+  [Telangana Today](https://telanganatoday.com/water-pumping-begins-into-mallanna-sagar-with-30-tmcft-target)). The
+  pump houses of Packages 10 and 11 and those at Akkaram and Markook have no mapped position and are not drawn.
+- **Status as of 2025.** The CAG audit (chapter V, 5.4) reports the NDSA committee's finding that Medigadda barrage
+  was "rendered useless until fully rehabilitated" after its piers sank in October 2023, and that Annaram and Sundilla
+  share its design. The NDSA's final report (24 April 2025) keeps all three Link I barrages in free flow
+  ([Siasat](https://www.siasat.com/medigadda-barrage-flagged-as-highest-risk-irrigation-project-by-ndsa-3333657/),
+  [Construction World](https://www.constructionworld.in/policy-updates-and-economic-news/ndsa-flags-irreversible-damage-to-klis-medigadda-barrage/73223)).
+  The diorama therefore shows Link I and its three pump houses as idle and the three barrages as "free flow", with no
+  water held or pouring. Link II has been lifted in season since August 2025, from Yellampalli through Nandi and
+  Gayatri ([Telangana Today](https://telanganatoday.com/irrigation-officials-resume-partial-operations-of-kaleshwaram-from-yellampalli)),
+  and is animated. The flow is illustrative, not a live reading.
+
 ## 6k. Land cover (ESA WorldCover 2021)
 
 - **What:** ESA WorldCover 2021 v200, 10 m global land cover in eleven classes (tree cover, shrubland, grassland, cropland, built-up, bare, snow, water, wetland, mangrove, moss), CC BY 4.0, Zanaga et al. 2022, https://esa-worldcover.org/. `fetch_data.py` reads the 1/32 overview (320 m) of the six 3° cloud-optimised tiles around Telangana straight from the public bucket (`https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/`) and writes one small mosaic, `data/raw/worldcover_320m.tif` (0.9 MB, committed).

@@ -382,7 +382,9 @@ uv run python propose_water.py    # the Proposal view: reservoir sites, routes, 
 uv run python build_diorama.py    # the 3D diorama (web/diorama.html): a terrain block for the state and each
                                   # district, with its water, rivers, canals, barrages, trees and Hyderabad's buildings;
                                   # the larger tanks become flat lake surfaces at their DEM level and canal pieces
-                                  # drawn uphill are reversed, so the Flow animation runs downhill
+                                  # drawn uphill are reversed, so the Flow animation runs downhill; a relief texture (90 m slopes) and a
+                                  # water texture with river flow directions; Kaleshwaram links routed through their
+                                  # pump houses along the mapped conduits, with the 2025 status (DATA_SOURCES 6m)
                                   # -> web/data/diorama/ (~25 s); the models come from
                                   # blender -b -P blender/diorama_assets.py -> web/models/*.glb (committed)
 uv run python web_smoke_test.py   # headless Edge check of the web map -> out/web_home.png

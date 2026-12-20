@@ -28,6 +28,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 import geopandas as gpd
+from pandas import concat as pd_concat
 import numpy as np
 import rasterio
 from PIL import Image
@@ -51,11 +52,14 @@ WGS84 = "EPSG:4326"
 NODATA = -32768
 
 STATE_CELL_M = 1000.0           # state block: about 470 x 485 cells
-DISTRICT_MAX_CELLS = 400        # longest side of a district block
+DISTRICT_MAX_CELLS = 560        # longest side of a district block (the relief texture adds detail below this)
 DEM_NATIVE_M = 90.0             # Copernicus GLO-90; a district never goes finer than this
 PAD_CELLS = 2
 SMOOTH_SIGMA_CELLS = 0.7        # tames surface-model noise (trees, buildings)
-WATER_TEXTURE_MAX_PX = 2048
+WATER_TEXTURE_MAX_PX = {"state": 2048, "district": 4096}   # districts: ~20 m a pixel, so tank shores stay crisp
+RELIEF_MAX_PX = 2048            # relief (slope) texture: the DEM's own 90 m where that fits
+RELIEF_SLOPE_FULL = 0.25        # slope (m/m) stored as the end of the 8-bit range
+FLOW_SPEED = (0.35, 1.0)        # river flow vector length in the texture, from small streams to the Godavari
 WORLDCOVER = ROOT / "data" / "raw" / "worldcover_320m.tif"
 TREE_CLASS, BUILT_CLASS = 10, 50          # ESA WorldCover classes
 WORLDCOVER_CELL_M = 300.0                  # about 320 m at Telangana's latitude; points are jittered within it
@@ -101,7 +105,7 @@ DAM_DEFAULT_M = 1500.0
 # Per scale: line simplification and densify step (metres), and which features to keep.
 SCALES = {
     "state": {"simplify": 400.0, "step": 1000.0, "river_min_q": 30.0, "canal_min_km": 3.0, "water_min_ha": 20.0, "lake_min_ha": 800.0},
-    "district": {"simplify": 25.0, "step": 150.0, "river_min_q": 2.0, "canal_min_km": 0.0, "water_min_ha": 0.0, "lake_min_ha": 40.0},
+    "district": {"simplify": 25.0, "step": 150.0, "river_min_q": 2.0, "canal_min_km": 0.0, "water_min_ha": 0.0, "lake_min_ha": 10.0},
 }
 CANAL_FLIP_M = 3.0   # a canal piece whose far end is this much higher than its start was digitised against the flow
 
@@ -152,16 +156,61 @@ def build_grid(dem: np.ndarray, dem_transform, region, cell: float) -> dict:
             "nx": nx, "ny": ny, "cell": cell}
 
 
-def write_water_texture(water, grid: dict, path: Path) -> None:
-    width_m = grid["nx"] * grid["cell"]
-    height_m = grid["ny"] * grid["cell"]
-    scale = WATER_TEXTURE_MAX_PX / max(width_m, height_m)
-    w, h = max(1, round(width_m * scale)), max(1, round(height_m * scale))
-    transform = from_origin(grid["left"], grid["top"], width_m / w, height_m / h)
-    shapes = [(mapping(g), 255) for g in water if not g.is_empty]
-    image = rasterize(shapes, out_shape=(h, w), transform=transform, fill=0, dtype=np.uint8, all_touched=True) \
-        if shapes else np.zeros((h, w), np.uint8)
-    Image.fromarray(image, mode="L").save(path, optimize=True)
+def texture_grid(grid: dict, max_px: int, finest_m: float = 0.0) -> tuple[int, int, object]:
+    """Size and transform of a texture over the block, at most max_px on its long side and no finer than finest_m."""
+    width_m, height_m = grid["nx"] * grid["cell"], grid["ny"] * grid["cell"]
+    px_m = max(max(width_m, height_m) / max_px, finest_m)
+    w, h = max(1, round(width_m / px_m)), max(1, round(height_m / px_m))
+    return w, h, from_origin(grid["left"], grid["top"], width_m / w, height_m / h)
+
+
+def write_water_texture(water, river_water, rivers: gpd.GeoDataFrame, grid: dict, max_px: int, path: Path) -> None:
+    """RGB texture over the block. R: still and flowing water (tanks, reservoirs and OSM river channels). G, B: the flow
+    direction in river channels (east and south, 128 = none), taken from the nearest HydroRIVERS reach and longer for
+    bigger rivers, for the page to move ripples downstream."""
+    from scipy.ndimage import distance_transform_edt
+    w, h, transform = texture_grid(grid, max_px)
+    still = [(mapping(g), 255) for g in water if not g.is_empty]
+    flowing = [(mapping(g), 255) for g in river_water if not g.is_empty]
+    mask = rasterize(still + flowing, out_shape=(h, w), transform=transform, fill=0, dtype=np.uint8, all_touched=True) \
+        if still or flowing else np.zeros((h, w), np.uint8)
+    flow = np.full((h, w, 2), 128, np.uint8)
+    if flowing and len(rivers):
+        channel = rasterize(flowing, out_shape=(h, w), transform=transform, fill=0, dtype=np.uint8, all_touched=True) > 0
+        vectors, shapes = [], []
+        for geom, q in zip(rivers.geometry, rivers["q"].astype(float)):
+            speed = min(FLOW_SPEED[1], FLOW_SPEED[0] + 0.15 * math.log10(max(1.0, q)))
+            for part in line_parts(geom):
+                c = list(part.coords)
+                for (x0, y0), (x1, y1) in zip(c, c[1:]):
+                    length = math.hypot(x1 - x0, y1 - y0)
+                    if length > 0:
+                        vectors.append(((x1 - x0) / length * speed, -(y1 - y0) / length * speed))   # east, south
+                        shapes.append((mapping(LineString([(x0, y0), (x1, y1)])), len(vectors)))
+        if shapes:
+            ids = rasterize(shapes, out_shape=(h, w), transform=transform, fill=0, dtype=np.int32, all_touched=True)
+            _, (iy, ix) = distance_transform_edt(ids == 0, return_indices=True)
+            nearest = ids[iy, ix]
+            table = np.array([(0.0, 0.0)] + vectors, np.float32)
+            v = table[nearest]
+            flow[channel] = np.clip(np.round(128 + 127 * v[channel]), 1, 255).astype(np.uint8)
+    Image.fromarray(np.dstack([mask, flow]), mode="RGB").save(path, optimize=True)
+
+
+def write_relief_texture(dem: np.ndarray, dem_transform, grid: dict, path: Path) -> None:
+    """Ground slope east (R) and south (G) at the DEM's own resolution, for the page to light relief finer than the
+    mesh: `128 + 127 * slope / RELIEF_SLOPE_FULL`. B is 255 inside the region."""
+    w, h, transform = texture_grid(grid, RELIEF_MAX_PX, DEM_NATIVE_M)
+    heights = np.full((h, w), np.nan, dtype=np.float32)
+    reproject(dem, heights, src_transform=dem_transform, src_crs=WGS84, src_nodata=np.nan,
+              dst_transform=transform, dst_crs=TARGET_CRS, dst_nodata=np.nan, resampling=Resampling.bilinear)
+    valid = np.isfinite(heights)
+    filled = np.where(valid, heights, np.nanmean(heights))
+    filled = gaussian_filter(filled, SMOOTH_SIGMA_CELLS)        # the same noise taming as the mesh
+    d_south, d_east = np.gradient(filled, transform.a)          # rows run south, columns east
+    encode = lambda s: np.clip(np.round(128 + 127 * s / RELIEF_SLOPE_FULL), 0, 255).astype(np.uint8)
+    Image.fromarray(np.dstack([encode(d_east), encode(d_south), np.where(valid, 255, 0).astype(np.uint8)]), mode="RGB") \
+        .save(path, optimize=True)
 
 
 def local_coords(geom, grid: dict) -> list[int]:
@@ -195,6 +244,8 @@ def orient_downhill(lines: list[dict], grid: dict) -> int:
     OSM draws canals in either direction; HydroRIVERS rivers already run downstream and are left alone."""
     flipped = 0
     for line in lines:
+        if re.search(r"pressure main|tunnel", line.get("s") or "", re.I):
+            continue   # lifts climb by design and tunnels have no surface level to judge by; the KLIS routes carry their flow
         p = line["p"]
         start, end = grid_height(grid, p[0], p[1]), grid_height(grid, p[-2], p[-1])
         if start is not None and end is not None and end > start + CANAL_FLIP_M:
@@ -261,10 +312,15 @@ def build_region(slug: str, name: str, kind: str, region, dem, dem_transform, la
 
     water = [g for g, ha in zip(layers["water"].geometry, layers["water"]["area_ha"]) if ha >= scale["water_min_ha"]]
     water = [g.intersection(region) for g in water if g.intersects(region)]
-    write_water_texture(water, grid, OUT / f"{slug}.png")
-
     rivers = layers["flow"][layers["flow"]["q"] >= scale["river_min_q"]]
-    canals = layers["canals"][layers["canals"]["km"] >= scale["canal_min_km"]]
+    river_water = [g.intersection(region) for g in layers["river_water"].geometry if g.intersects(region)]
+    write_water_texture(water, river_water, layers["flow"][layers["flow"].intersects(region.buffer(5000))], grid,
+                        WATER_TEXTURE_MAX_PX[kind], OUT / f"{slug}.png")
+    write_relief_texture(dem, dem_transform, grid, OUT / f"{slug}.relief.png")
+    all_canals = canals = layers["canals"][layers["canals"]["km"] >= scale["canal_min_km"]]
+    # pressure mains and tunnels are drawn once, as pipes and tunnels from the conduits layer (OSM maps each of a pump
+    # house's parallel mains, which as canal ribbons fanned out into a wide brown band close up)
+    canals = canals[~canals["scheme"].fillna("").str.contains("pressure main|tunnel", case=False)]
     vectors = {
         "rivers": clip_lines(rivers, region, grid, scale,
                              lambda r: {"q": round(float(r["q"]), 1), "n": text(r["name"])}),
@@ -275,13 +331,14 @@ def build_region(slug: str, name: str, kind: str, region, dem, dem_transform, la
                                lambda r: {"k": r["kind"], "s": text(r["scheme"]), "c": text(r["construction"]) == "True"}),
         "links": clip_lines(layers["links"], region, grid, scale,
                             lambda r: {"n": f"{text(r['scheme'])} {text(r['link'])}".strip(), "st": text(r["status"]),
-                                       "k": text(r["kind"]), "from": text(r["from"]), "to": text(r["to"])}),
+                                       "k": text(r["kind"]), "from": text(r["from"]), "to": text(r["to"]),
+                                       "via": text(r["via"]), "note": text(r["note"])}),
         "dams": clip_points(layers["dams"][layers["dams"]["kind"] != "barrage"], region, grid,
                             lambda r: {"n": r["name"], "k": text(r["kind"]), "st": text(r["status"]),
                                        "h": r["height"] if isinstance(r["height"], (int, float)) and not math.isnan(r["height"]) else None}),
         "pumps": clip_points(layers["pumps"], region, grid,
                              lambda r: {"n": r["name"], "st": text(r["status"]), "s": text(r["scheme"]), "pw": text(r["power"]),
-                                        "a": r["heading"]}),
+                                        "a": r["heading"], "note": text(r.get("note"))}),
         "barrages": [dict(b, p=local_coords(b["segment"], grid), segment=None) for b in layers["barrages"]
                      if region.buffer(BORDER_WORKS_M).contains(b["segment"].centroid)],
         "dams3d": [dict({k: v for k, v in d.items() if k not in ("spill", "flanks")},
@@ -314,7 +371,7 @@ def build_region(slug: str, name: str, kind: str, region, dem, dem_transform, la
             "min": int(valid.min()), "max": int(valid.max()),
             "area_km2": round(region.area / 1e6),
             "water_count": int(layers["tank_points"].within(region).sum()),   # same OSM tanks the map counts, unmerged
-            "canal_km": round(sum(g.length for g in canals.geometry.intersection(region)) / 1000),
+            "canal_km": round(sum(g.length for g in all_canals.geometry.intersection(region)) / 1000),
             "buildings": buildings}
 
 
@@ -329,6 +386,144 @@ def pump_heading(point: Point, links: gpd.GeoDataFrame) -> float:
     """A pump house faces along the lift link it sits on: intake behind, delivery ahead."""
     distances = links.distance(point)
     return line_heading(links.geometry[distances.idxmin()], point) if len(links) else 0.0
+
+
+# ---- Kaleshwaram (KLIS): pump houses, routes and status ----
+# OSM pumping stations mapped without a name, identified by where they stand (Nominatim place positions) and by the
+# conduits that start and end at them. Names from the CAG audit (2024, ch. V) and press reports cited in DATA_SOURCES.
+KLIS_PUMP_HOUSES = {
+    817356434: ("Nandi pump house (Medaram)", "Link II, Package 6: lifts Yellampalli water into the Medaram (Nandi) reservoir"),
+    817356439: ("Gayatri pump house (Laxmipur)", "Link II, Package 8, underground: lifts the water on towards Mid Manair"),
+    12720470788: ("Tukkapur pump house", "Link IV, Package 12: lifts Ranganayaka Sagar water into Mallanna Sagar"),
+}
+KLIS_WAYPOINTS = {817356430: "Link II intake on the Yellampalli reservoir"}
+# The stops water passes on each link, in order. Between stops the route follows mapped OSM conduits and canals where
+# they join up and is a straight, schematic piece where they do not.
+KLIS_ROUTES = {
+    ("Medigadda Barrage", "Saraswati Barrage"): ["Lakshmi pump house", "Saraswati Barrage"],
+    ("Saraswati Barrage", "Parvati Barrage"): ["Saraswathi pump house", "Parvati Barrage"],
+    ("Parvati Barrage", "Sripada Yellampalli Project"): ["Parvathii pump house", "Sripada Yellampalli Project"],
+    ("Sripada Yellampalli Project", "Mid Manair Dam"): ["osm:817356430", "Nandi pump house (Medaram)", "Gayatri pump house (Laxmipur)",
+                                                       "Mid Manair Dam"],
+    ("Ranganayaka Sagar", "Mallanna Sagar"): ["Ranganayaka Sagar", "Tukkapur pump house", "Mallanna Sagar"],
+}
+# Status as of 2025, where it differs from "operational" in the link table.
+KLIS_LINK_I = ("Medigadda Barrage", "Saraswati Barrage", "Parvati Barrage")
+KLIS_IDLE_NOTE = ("idle since Oct 2023: the NDSA has the three Link I barrages kept in free flow until rehabilitated "
+                  "(NDSA final report, Apr 2025)")
+KLIS_LINK_II_NOTE = "lifted in season since Aug 2025 (Nandi and Gayatri pump houses), per press reports"
+ROUTE_CORRIDOR_M = 3000.0   # mapped lines this close to the straight line between two stops may carry the route,
+ROUTE_CORRIDOR_SHARE = 0.3  # or within this share of the stops' distance (a canal winds more on a long leg)
+ROUTE_GAP_M = 2500.0        # longest schematic jump between mapped lines
+ROUTE_GAP_COST = 3.0        # a schematic metre costs this many mapped metres, so mapped lines win when they go the right way
+ROUTE_CANAL_COST = 1.3      # plain canals cost a little more than KLIS conduits
+
+
+def osm_klis_stations() -> dict[int, Point]:
+    elements = json.loads((ROOT / "data" / "raw" / "osm_construction.json").read_text(encoding="utf-8"))["elements"]
+    to_m = Transformer.from_crs(WGS84, TARGET_CRS, always_xy=True)
+    wanted = set(KLIS_PUMP_HOUSES) | set(KLIS_WAYPOINTS)
+    return {e["id"]: Point(*to_m.transform((e.get("center") or e)["lon"], (e.get("center") or e)["lat"]))
+            for e in elements if e["id"] in wanted}
+
+
+def route_between(a: Point, b: Point, lines: list[tuple[LineString, str]]) -> list[tuple[list, str]]:
+    """Cheapest way from a to b over mapped lines (cost = length, canals a little dearer) joined by schematic jumps.
+    Returns pieces [(coords, kind)] in order of travel; kind is the mapped line's kind or "gap"."""
+    import heapq
+    from shapely.strtree import STRtree
+    corridor = LineString([a, b]).buffer(max(ROUTE_CORRIDOR_M, ROUTE_CORRIDOR_SHARE * a.distance(b)))
+    near = [(g, k) for g, k in lines if g.intersects(corridor)]
+    nodes, edges = [], {}
+    def node(xy):
+        nodes.append(xy)
+        return len(nodes) - 1
+    def link(i, j, cost, kind):
+        edges.setdefault(i, []).append((j, cost, kind))
+        edges.setdefault(j, []).append((i, cost, kind))
+    ends = []
+    for g, kind in near:
+        ids = [node(c) for c in g.coords]
+        weight = ROUTE_CANAL_COST if kind == "canal" else 1.0
+        for i, j in zip(ids, ids[1:]):
+            link(i, j, math.dist(nodes[i], nodes[j]) * weight, kind)
+        ends += [ids[0], ids[-1]]
+    start, goal = node((a.x, a.y)), node((b.x, b.y))
+    link(start, goal, a.distance(b) * ROUTE_GAP_COST, "gap")
+    points = [Point(xy) for xy in nodes]
+    tree = STRtree(points)
+    for i in ends + [start, goal]:
+        for j in tree.query(points[i].buffer(ROUTE_GAP_M)):
+            j = int(j)
+            if j != i:
+                link(i, j, math.dist(nodes[i], nodes[j]) * ROUTE_GAP_COST, "gap")
+    best, came, queue = {start: 0.0}, {}, [(0.0, start)]
+    while queue:
+        cost, i = heapq.heappop(queue)
+        if i == goal:
+            break
+        if cost > best.get(i, math.inf):
+            continue
+        for j, step, kind in edges.get(i, []):
+            if cost + step < best.get(j, math.inf):
+                best[j], came[j] = cost + step, (i, kind)
+                heapq.heappush(queue, (cost + step, j))
+    path, i = [], goal
+    while i != start:
+        prev, kind = came[i]
+        path.append((nodes[prev], nodes[i], kind))
+        i = prev
+    pieces: list[tuple[list, str]] = []
+    for p, q, kind in reversed(path):
+        if pieces and pieces[-1][1] == kind:
+            pieces[-1][0].append(q)
+        else:
+            pieces.append(([p, q], kind))
+    return pieces
+
+
+def route_klis(links: gpd.GeoDataFrame, dams: gpd.GeoDataFrame, pumps: gpd.GeoDataFrame,
+               conduits: gpd.GeoDataFrame, canals: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Replace the schematic arcs of the KLIS links in KLIS_ROUTES by routes through their pump houses along the mapped
+    conduits, one row per piece (column via: main, tunnel, canal or gap), and set the 2025 status of each KLIS link."""
+    stations = osm_klis_stations()
+    places = {r["name"]: r.geometry for _, r in dams.iterrows()} | {r["name"]: r.geometry for _, r in pumps.iterrows()}
+    places |= {f"osm:{k}": v for k, v in stations.items()}
+    lines = [(g, k) for geom, k in zip(conduits.geometry, conduits["kind"]) for g in line_parts(geom)]
+    lines += [(g, "canal") for geom in canals.geometry for g in line_parts(geom)]
+    rows = []
+    for _, link in links.iterrows():
+        row = link.to_dict()
+        row["via"], row["note"] = "", text(row.get("note"))
+        if text(row["scheme"]).startswith("Kaleshwaram"):
+            if row["from"] in KLIS_LINK_I:
+                row["status"], row["note"] = "idle", KLIS_IDLE_NOTE
+            elif row["from"] == "Sripada Yellampalli Project":
+                row["note"] = KLIS_LINK_II_NOTE
+        stops = KLIS_ROUTES.get((row["from"], row["to"]))
+        if not stops:
+            rows.append(row)
+            continue
+        missing = [s for s in stops if s not in places]
+        if missing:
+            print(f"  warning: KLIS route {row['from']} -> {row['to']} kept schematic, unknown stop(s) {missing}")
+            rows.append(row)
+            continue
+        mapped = gap = 0.0
+        for a, b in zip(stops, stops[1:]):
+            for coords, kind in route_between(places[a], places[b], lines):
+                piece = LineString(coords)
+                mapped, gap = (mapped, gap + piece.length) if kind == "gap" else (mapped + piece.length, gap)
+                rows.append(dict(row, geometry=piece, via=kind))
+        print(f"  KLIS {row['from']} -> {row['to']}: {mapped / 1000:.1f} km on mapped conduits, {gap / 1000:.1f} km schematic")
+    return gpd.GeoDataFrame(rows, geometry="geometry", crs=TARGET_CRS)
+
+
+def klis_pump_houses() -> gpd.GeoDataFrame:
+    stations = osm_klis_stations()
+    rows = [{"name": name, "status": "operational", "scheme": "Kaleshwaram", "power": None, "note": note,
+             "geometry": stations[i]} for i, (name, note) in KLIS_PUMP_HOUSES.items() if i in stations]
+    return gpd.GeoDataFrame(rows, geometry="geometry", crs=TARGET_CRS)
 
 
 def downstream_right(line: LineString, water: gpd.GeoDataFrame, river_line, at: float | None = None) -> tuple[LineString, str]:
@@ -392,7 +587,8 @@ def build_barrages(dams: gpd.GeoDataFrame, crests: gpd.GeoDataFrame, flow: gpd.G
         segment, side_from = downstream_right(LineString([(centre.x - dx, centre.y - dy), (centre.x + dx, centre.y + dy)]),
                                               water, river_line)
         print(f"  barrage {dam['name']}: downstream side from the {side_from}")
-        barrages.append({"n": dam["name"], "st": text(dam["status"]), "s": text(dam["scheme"]), "gates": int(gates),
+        status = "free flow" if dam["name"] in KLIS_LINK_I else text(dam["status"])   # NDSA, see KLIS_IDLE_NOTE
+        barrages.append({"n": dam["name"], "st": status, "s": text(dam["scheme"]), "gates": int(gates),
                          "est": "gates" not in spec, "len": round(length), "osm": bool(len(lines)), "side": side_from,
                          "segment": segment})
     return barrages
@@ -549,6 +745,16 @@ def write_buildings(region, grid: dict, path: Path) -> int:
     return len(out)
 
 
+def load_river_water() -> gpd.GeoDataFrame:
+    """OSM river channels (water=river ways; the multipolygon relations came without member geometry)."""
+    from build_web_data import osm_polygon
+    elements = json.loads((ROOT / "data" / "raw" / "osm_water.json").read_text(encoding="utf-8"))["elements"]
+    shapes = [osm_polygon(e) for e in elements
+              if e.get("tags", {}).get("water") == "river" or e.get("tags", {}).get("waterway") == "riverbank"]
+    shapes = [g for g in shapes if g is not None]
+    return gpd.GeoDataFrame(geometry=shapes, crs=WGS84).to_crs(TARGET_CRS).buffer(0).to_frame("geometry")
+
+
 def load_layers(districts: gpd.GeoDataFrame) -> dict:
     tanks = read_layer("tanks.geojson")
     reservoirs = read_layer("reservoirs.geojson")
@@ -562,14 +768,18 @@ def load_layers(districts: gpd.GeoDataFrame) -> dict:
     canals["km"] = canals["km"].astype(float)
     tank_points = gpd.GeoSeries(tanks.geometry.representative_point(), crs=TARGET_CRS)
     dams = read_points("dams.json")
-    links = read_layer("links.geojson")
     pumps = read_points("pumphouses.json")
-    pumps["heading"] = [pump_heading(p, links) for p in pumps.geometry]
+    pumps = gpd.GeoDataFrame(pd_concat([pumps, klis_pump_houses()]), geometry="geometry", crs=TARGET_CRS)
+    link_i = pumps["name"].isin(["Lakshmi pump house", "Saraswathi pump house", "Parvathii pump house"])
+    pumps.loc[link_i, "status"] = "idle"
+    conduits = read_layer("conduits.geojson")
+    links = route_klis(read_layer("links.geojson"), dams, pumps, conduits, canals)
+    pumps["heading"] = [pump_heading(p, links[links["via"] != "gap"] if (links["via"] != "gap").any() else links) for p in pumps.geometry]
     crests = read_layer("dam_lines.geojson")
     trees, built = load_cover()
-    return {"water": water, "tank_points": tank_points, "flow": flow, "barrages": build_barrages(dams, crests, flow, water),
+    return {"water": water, "river_water": load_river_water(), "tank_points": tank_points, "flow": flow, "barrages": build_barrages(dams, crests, flow, water),
             "dams3d": build_dams(dams, crests, flow, water),
-            "trees": trees, "built": built, "canals": canals, "conduits": read_layer("conduits.geojson"),
+            "trees": trees, "built": built, "canals": canals, "conduits": conduits,
             "links": links, "dams": dams,
             "pumps": pumps, "cities": read_points("cities.json"), "districts": districts}
 
