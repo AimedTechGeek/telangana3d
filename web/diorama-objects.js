@@ -101,7 +101,11 @@ export async function loadModels() {
       gltf.scene.updateMatrixWorld(true);
       const parts = [];
       gltf.scene.traverse((o) => {
-        if (o.isMesh) parts.push({ geometry: o.geometry.clone().applyMatrix4(o.matrixWorld), material: o.material });
+        if (!o.isMesh) return;
+        // loaded once and shared by every rebuild: the page must not dispose these with an old scene
+        const geometry = o.geometry.clone().applyMatrix4(o.matrixWorld);
+        geometry.userData.shared = o.material.userData.shared = true;
+        parts.push({ geometry, material: o.material });
       });
       models[name] = parts;
     } catch (error) {
@@ -133,6 +137,7 @@ function instanced(name, count, { shadow = true, opacity = 1, water = false } = 
   const group = new THREE.Group();
   for (const { geometry, material } of partsOf(name)) {
     const m = opacity < 1 ? Object.assign(material.clone(), { transparent: true, opacity }) : material;
+    if (m !== material) m.userData.shared = false;
     const mesh = new THREE.InstancedMesh(geometry, m, count);
     mesh.castShadow = shadow;
     mesh.receiveShadow = true;

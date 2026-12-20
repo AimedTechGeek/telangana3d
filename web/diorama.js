@@ -629,7 +629,8 @@ function fitShadow(force = false) {
 // shader programs alive, and the new materials (same cache keys) reuse them instead of compiling again.
 let retired = [];
 function disposeRetired() {
-  for (const old of retired) old.traverse((o) => { o.geometry?.dispose(); if (o.material) [].concat(o.material).forEach((m) => m.dispose()); });
+  const dispose = (x) => { if (x && !x.userData.shared) x.dispose(); };   // shared: the loaded models, still in use
+  for (const old of retired) old.traverse((o) => { dispose(o.geometry); if (o.material) [].concat(o.material).forEach(dispose); });
   retired = [];
 }
 function rebuild(keepCamera = false) {
