@@ -5,6 +5,8 @@
 // Sizes: barrages keep their real length and gate count; their height follows the terrain's vertical exaggeration
 // so they meet the (exaggerated) banks. Pump houses, trees and village houses are real size close up and grow
 // with camera distance (screen boost) so they stay visible; the city's buildings are always real footprints.
+// From afar, barrages, dams and pump houses are also drawn as landmarks: scaled up about their own centre so they
+// stay a readable share of the view (as a ski chart draws its lifts), back to real size as the camera comes close.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
@@ -13,9 +15,10 @@ const BAY = { pitch: 18, height: 25, end: 30 };     // metres, as built in Blend
 const BARRAGE_HEIGHT_M = { min: 15, max: 35 };       // structure height above the bed, from the bank heights
 const TREE_M = 14, HOUSE_M = { w: 14, d: 10, h: 7 };
 const PUMP_M = 1;                                    // the pump-house model is already in metres
-const BOOST = { dam: 0.006, across: 0.012, pump: 0.012, tree: 0.0035, house: 0.003 };   // wanted size as a share of camera distance
+const BOOST = { dam: 0.006, across: 0.012, pump: 0.05, tree: 0.0035, house: 0.003 };   // wanted size as a share of camera distance
 const BOOST_MIN = { across: 2.5, dam: 1.5 };      // barrages and dams are at least this much thicker than real, so they read close up
-const BOOST_MAX = { dam: 5, across: 14, pump: 12, tree: 40, house: 40 };
+const BOOST_MAX = { dam: 5, across: 14, pump: 100, tree: 40, house: 40 };
+const LANDMARK = { share: 0.08, max: 10, damMax: 3 };   // a work is drawn at least this share of the camera distance long, up to max times real (long dams less, so they stay on the block)
 const DAM_TOP_M = 8, DAM_SLOPE = 2.5;
 const DAM_NOMINAL_M = 52, SPILL_PITCH_M = 18, GRAVITY_PITCH_M = 20;   // dam models: crest road top, bay and block pitch
 const DAM_HEIGHT_M = { min: 12, max: 60 };
@@ -150,6 +153,15 @@ function instanced(name, count, { shadow = true, opacity = 1, water = false } = 
 
 const m4 = new THREE.Matrix4(), pos = new THREE.Vector3(), quat = new THREE.Quaternion(), scl = new THREE.Vector3();
 const UP = new THREE.Vector3(0, 1, 0);
+const pivot = new THREE.Matrix4(), pivotScale = new THREE.Matrix4();
+const landmark = (distKm, sizeKm, max = LANDMARK.max) => Math.min(max, Math.max(1, distKm * LANDMARK.share / Math.max(sizeKm, 0.05)));
+// Scale a composed matrix by L about (cx, cy, cz): a work grows from its own footprint on the ground.
+function lift(matrix, cx, cy, cz, L) {
+  if (L === 1) return matrix;
+  pivot.makeTranslation(-cx, -cy, -cz).premultiply(pivotScale.makeScale(L, L, L));
+  pivot.premultiply(pivotScale.makeTranslation(cx, cy, cz));
+  return matrix.premultiply(pivot);
+}
 function compose(x, y, z, angle, sx, sy, sz) {
   quat.setFromAxisAngle(UP, angle);
   return m4.compose(pos.set(x, y, z), quat, scl.set(sx, sy, sz));
@@ -176,19 +188,20 @@ export function buildObjects(ctx) {
     const info = { title: b.n, lines: [b.st === 'free flow' ? 'gates kept open (free flow) since 2023: NDSA found it unsafe to hold water until rehabilitated' : null,
                                        b.gates ? `${b.gates} gates${b.est ? ' (estimated from length)' : ''}, ${(b.len / 1000).toFixed(2)} km` : `${(b.len / 1000).toFixed(2)} km, no published gate design`,
                                        b.st, `drawn ${Math.round(heightM)} m high (from the bank heights, approximate)`].filter(Boolean) };
-    const y = yOf(bed);
+    const y = yOf(bed), cx = (x0 + x1) / 2, cz = (z0 + z1) / 2;
     if (b.gates > 0) {
       const pitch = length / b.gates;
       const bays = instanced('barrage_bay', b.gates, { opacity: b.st === 'proposed' ? 0.45 : 1, water: b.st === 'operational' });
       const ends = instanced('barrage_end', 2);
       bays.userData.info = ends.userData.info = info;
       pickables.add(bays, ends);
-      scaled.push({ kind: 'across', update: (boost) => {
+      scaled.push({ kind: 'across', update: (boost, dist) => {
+        const L = landmark(dist, length);
         for (let i = 0; i < b.gates; i++) {
-          bays.userData.setMatrix(i, compose(x0 + dx * pitch * i, y, z0 + dz * pitch * i, angle, pitch / BAY.pitch, sy, boost / 1000));
+          bays.userData.setMatrix(i, lift(compose(x0 + dx * pitch * i, y, z0 + dz * pitch * i, angle, pitch / BAY.pitch, sy, boost / 1000), cx, y, cz, L));
         }
-        ends.userData.setMatrix(0, compose(x0, y, z0, angle + Math.PI, 1 / 1000, sy, boost / 1000));
-        ends.userData.setMatrix(1, compose(x1, y, z1, angle, 1 / 1000, sy, boost / 1000));
+        ends.userData.setMatrix(0, lift(compose(x0, y, z0, angle + Math.PI, 1 / 1000, sy, boost / 1000), cx, y, cz, L));
+        ends.userData.setMatrix(1, lift(compose(x1, y, z1, angle, 1 / 1000, sy, boost / 1000), cx, y, cz, L));
         bays.userData.commit(); ends.userData.commit();
       } });
     } else {
@@ -196,9 +209,9 @@ export function buildObjects(ctx) {
                                   new THREE.MeshStandardMaterial({ color: COLOURS.ghost, transparent: true, opacity: 0.4 }));
       wall.userData.info = info;
       pickables.add(wall);
-      scaled.push({ kind: 'across', update: (boost) => {
+      scaled.push({ kind: 'across', update: (boost, dist) => {
         wall.matrixAutoUpdate = false;
-        wall.matrix.copy(compose(x0, y, z0, angle, length, heightM * workScale(heightM, exag) / 1000, 30 * boost / 1000));
+        wall.matrix.copy(lift(compose(x0, y, z0, angle, length, heightM * workScale(heightM, exag) / 1000, 30 * boost / 1000), cx, y, cz, landmark(dist, length)));
       } });
     }
   }
@@ -218,6 +231,9 @@ export function buildObjects(ctx) {
     const heightM = d.h ?? Math.min(DAM_HEIGHT_M.max, Math.max(DAM_HEIGHT_M.min, Math.max(...all) - bed));
     const vs = workScale(heightM, exag), yTop = yOf(bed) + heightM * vs / 1000;
     const opacity = d.st === 'proposed' ? 0.45 : 1;
+    const pts = [...(spill ?? []), ...flanks.flat()], xs = pts.map((p) => p[0]), zs = pts.map((p) => p[1]);
+    const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cz = (Math.min(...zs) + Math.max(...zs)) / 2, cy = yOf(bed);
+    const sizeKm = Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...zs) - Math.min(...zs));
     const info = { title: d.n, lines: [
       `${d.masonry ? 'masonry gravity dam' : 'earth dam with a masonry spillway'}, ${(d.len / 1000).toFixed(2)} km long (${d.len_src})`,
       d.h ? `${d.h} m high` : `height ${Math.round(heightM)} m from the bank heights (approximate)`,
@@ -231,8 +247,9 @@ export function buildObjects(ctx) {
       const bays = instanced('dam_spillway_bay', d.gates, { opacity, water: d.st === 'operational' });
       bays.userData.info = info;
       pickables.add(bays);
-      scaled.push({ kind: 'dam', update: (boost) => {
-        for (let i = 0; i < d.gates; i++) bays.userData.setMatrix(i, compose(x0 + ux * pitch * i, yOf(bed), z0 + uz * pitch * i, angle, pitch / SPILL_PITCH_M, sy, boost / 1000));
+      scaled.push({ kind: 'dam', update: (boost, dist) => {
+        const L = landmark(dist, sizeKm, LANDMARK.damMax);
+        for (let i = 0; i < d.gates; i++) bays.userData.setMatrix(i, lift(compose(x0 + ux * pitch * i, yOf(bed), z0 + uz * pitch * i, angle, pitch / SPILL_PITCH_M, sy, boost / 1000), cx, cy, cz, L));
         bays.userData.commit();
       } });
     }
@@ -243,12 +260,13 @@ export function buildObjects(ctx) {
       const blocks = instanced('dam_gravity_block', segments.length, { opacity });
       blocks.userData.info = info;
       pickables.add(blocks);
-      scaled.push({ kind: 'dam', update: (boost) => {
+      scaled.push({ kind: 'dam', update: (boost, dist) => {
+        const L = landmark(dist, sizeKm, LANDMARK.damMax);
         segments.forEach(([[ax, az], [bx, bz]], i) => {
           const g = Math.min(...[ground(ax, az), ground(bx, bz)].filter(Number.isFinite));
           const base = Math.min(yOf(Number.isFinite(g) ? g : bed), yTop - 0.002), len = Math.hypot(bx - ax, bz - az);
-          blocks.userData.setMatrix(i, compose(ax, base, az, Math.atan2(-(bz - az), bx - ax), len / GRAVITY_PITCH_M,
-                                               (yTop - base) / DAM_NOMINAL_M, boost / 1000));
+          blocks.userData.setMatrix(i, lift(compose(ax, base, az, Math.atan2(-(bz - az), bx - ax), len / GRAVITY_PITCH_M,
+                                                    (yTop - base) / DAM_NOMINAL_M, boost / 1000), cx, cy, cz, L));
         });
         blocks.userData.commit();
       } });
@@ -274,8 +292,9 @@ export function buildObjects(ctx) {
       });
       return sum >= 0 ? 1 : -1;
     });
-    scaled.push({ kind: 'dam', update: (boost) => {
-      const p = [], c = [];
+    scaled.push({ kind: 'dam', update: (boost, dist) => {
+      const p = [], c = [], L = landmark(dist, sizeKm, LANDMARK.damMax);
+      const at = ([x, y, z]) => [cx + (x - cx) * L, cy + (y - cy) * L, cz + (z - cz) * L];
       for (const [f, pts] of flanks.entries()) {
         const sign = upstreamSign[f];
         const ring = pts.map(([x, z], i) => {
@@ -290,7 +309,7 @@ export function buildObjects(ctx) {
         for (let i = 1; i < ring.length; i++) {
           const a = ring[i - 1], b = ring[i];
           for (const [u, v, colour] of [['tl', 'tr', earthColours.top], ['bl', 'tl', earthColours.wet], ['tr', 'br', earthColours.dry]]) {
-            p.push(...a[u], ...b[u], ...a[v], ...a[v], ...b[u], ...b[v]);
+            for (const corner of [a[u], b[u], a[v], a[v], b[u], b[v]]) p.push(...at(corner));
             for (let k = 0; k < 6; k++) c.push(colour.r, colour.g, colour.b);
           }
         }
@@ -404,10 +423,11 @@ export function buildObjects(ctx) {
     for (const s of scaled) {
       const real = { dam: 0.04, across: 0.03, pump: 0.12, tree: TREE_M / 1000, house: HOUSE_M.w / 1000 }[s.kind];
       const boost = Math.min(BOOST_MAX[s.kind], Math.max(BOOST_MIN[s.kind] ?? 1, cameraDistanceKm * BOOST[s.kind] / real));
-      const prev = lastBoost[s.kind + scaled.indexOf(s)];
-      if (prev && Math.abs(boost / prev - 1) < 0.08) continue;
-      lastBoost[s.kind + scaled.indexOf(s)] = boost;
-      s.update(boost);
+      const key = s.kind + scaled.indexOf(s), prev = lastBoost[key];
+      const works = s.kind === 'dam' || s.kind === 'across';   // their landmark scale follows the distance itself
+      if (prev && Math.abs(boost / prev.boost - 1) < 0.08 && (!works || Math.abs(cameraDistanceKm / prev.dist - 1) < 0.08)) continue;
+      lastBoost[key] = { boost, dist: cameraDistanceKm };
+      s.update(boost, cameraDistanceKm);
       changed = true;
     }
     return changed;   // the caller redraws the shadow map when something was resized
